@@ -705,6 +705,274 @@ TEST(infinite_and_huge_frame_times_are_safe) {
     CHECK(engine.size() == 1);
 }
 
+// --- Groups ------------------------------------------------------------------
+
+TEST(group_runs_members_in_parallel) {
+    Engine engine;
+    float x = 0, y = 0;
+    int done = 0;
+    auto h = engine.group()
+                 .add(engine.tween(x).to(10.0f).duration(1.0f))
+                 .add(engine.tween(y).to(10.0f).duration(2.0f))
+                 .onComplete([&] { ++done; })
+                 .start();
+    CHECK(engine.size() == 2);
+    engine.update(0.5f);
+    CHECK_NEAR(x, 5.0f);
+    CHECK_NEAR(y, 2.5f);
+    engine.update(1.0f);
+    CHECK(x == 10.0f);
+    CHECK(h.isActive()); // y still running
+    CHECK(done == 0);
+    engine.update(1.0f);
+    CHECK(y == 10.0f);
+    CHECK(done == 1);
+    CHECK(!h.isActive());
+    engine.update(1.0f);
+    CHECK(done == 1);
+}
+
+TEST(group_handle_controls_every_member) {
+    Engine engine;
+    float x = 0, y = 0;
+    auto h = engine.group().add(engine.tween(x).to(1.0f)).add(engine.tween(y).to(1.0f)).start();
+    engine.update(0.25f);
+    h.pause();
+    CHECK(h.isPaused());
+    engine.update(1.0f);
+    CHECK_NEAR(x, 0.25f);
+    CHECK_NEAR(y, 0.25f);
+    h.resume();
+    h.setTimeScale(2.0f);
+    CHECK(h.timeScale() == 2.0f);
+    engine.update(0.125f);
+    CHECK_NEAR(x, 0.5f);
+    CHECK_NEAR(y, 0.5f);
+    h.seek(0.1f);
+    CHECK_NEAR(x, 0.1f);
+    CHECK_NEAR(y, 0.1f);
+}
+
+TEST(group_stagger) {
+    Engine engine;
+    float items[3] = {0, 0, 0};
+    auto g = engine.group().stagger(0.1f);
+    for (float& item : items) g.add(engine.tween(item).to(1.0f).duration(1.0f));
+    g.start();
+    engine.update(0.5f);
+    CHECK_NEAR(items[0], 0.5f);
+    CHECK_NEAR(items[1], 0.4f);
+    CHECK_NEAR(items[2], 0.3f);
+}
+
+TEST(group_stop_and_clear_skip_on_complete) {
+    Engine engine;
+    float x = 0, y = 0;
+    int done = 0;
+    auto h = engine.group().add(engine.tween(x).to(1.0f)).add(engine.tween(y).to(1.0f))
+                 .onComplete([&] { ++done; }).start();
+    engine.update(0.5f);
+    h.stop();
+    CHECK(!h.isActive());
+    CHECK(engine.empty());
+    engine.group().add(engine.tween(x).to(1.0f)).onComplete([&] { ++done; }).start();
+    engine.clear();
+    engine.update(2.0f);
+    CHECK(done == 0);
+}
+
+TEST(group_finish_fires_on_complete) {
+    Engine engine;
+    float x = 0, y = 0;
+    std::string log;
+    auto h = engine.group()
+                 .add(engine.tween(x).to(1.0f).onComplete([&] { log += "x"; }))
+                 .add(engine.tween(y).to(1.0f).delay(5.0f).onComplete([&] { log += "y"; }))
+                 .onComplete([&] { log += "G"; })
+                 .start();
+    h.finish();
+    CHECK(x == 1.0f && y == 1.0f);
+    CHECK(log == "xyG");
+    CHECK(engine.empty());
+}
+
+TEST(group_seek_past_end_is_silent) {
+    Engine engine;
+    float x = 0;
+    int done = 0;
+    auto h = engine.group().add(engine.tween(x).to(1.0f)).onComplete([&] { ++done; }).start();
+    h.seek(10.0f);
+    CHECK(x == 1.0f);
+    CHECK(done == 0);
+    CHECK(!h.isActive());
+}
+
+TEST(group_member_overwritten_still_completes) {
+    Engine engine;
+    float x = 0, y = 0;
+    int done = 0;
+    engine.group().add(engine.tween(x).to(1.0f)).add(engine.tween(y).to(1.0f).duration(2.0f))
+        .onComplete([&] { ++done; }).start();
+    engine.update(0.5f);
+    engine.tween(y).to(-1.0f).overwrite().start(); // takes y away from the group
+    engine.update(1.0f);
+    CHECK(done == 1);
+}
+
+TEST(empty_group_completes_immediately) {
+    Engine engine;
+    int done = 0;
+    auto h = engine.group().onComplete([&] { ++done; }).start();
+    CHECK(done == 1);
+    CHECK(!h.isActive());
+}
+
+TEST(group_of_chains_and_reused_builders) {
+    Engine engine;
+    float a = 0, b = 0, c = 0;
+    auto fadeIn = engine.tween(a).to(1.0f);
+    engine.group().add(fadeIn.then(b).to(1.0f)).add(engine.tween(c).to(1.0f).duration(2.0f)).start();
+    engine.update(1.5f);
+    CHECK(a == 1.0f);
+    CHECK_NEAR(b, 0.5f);
+    CHECK_NEAR(c, 0.75f);
+    fadeIn.start(); // the builder is still usable on its own
+    CHECK(engine.size() == 3);
+}
+
+TEST(group_on_complete_can_start_another_group) {
+    Engine engine;
+    float x = 0, y = 0;
+    engine.group().add(engine.tween(x).to(1.0f)).onComplete([&] {
+        engine.group().add(engine.tween(y).to(1.0f)).start();
+    }).start();
+    engine.update(1.0f);
+    CHECK(x == 1.0f);
+    engine.update(0.5f);
+    CHECK_NEAR(y, 0.5f);
+}
+
+// --- Lifetime: tweens that stop when their owner is destroyed -----------------
+
+struct Widget {
+    float scale = 1.0f;
+    float alpha = 0.0f;
+    Lifetime lifetime;
+};
+
+TEST(destroyed_owner_stops_its_tweens) {
+    Engine engine;
+    int callbacks = 0;
+    auto* w = new Widget;
+    auto h = engine.tween(w->scale).to(2.0f).owner(w->lifetime)
+                 .onUpdate([&] { ++callbacks; }).onComplete([&] { ++callbacks; }).start();
+    engine.update(0.5f);
+    CHECK(callbacks == 1);
+    delete w; // AddressSanitizer would catch any later write to w->scale
+    CHECK(!h.isActive());
+    CHECK(engine.empty());
+    engine.update(0.5f);
+    engine.update(1.0f);
+    CHECK(callbacks == 1);
+}
+
+TEST(owner_destroyed_inside_its_own_callback) {
+    Engine engine;
+    auto* w = new Widget;
+    int completes = 0;
+    engine.tween(w->alpha).to(1.0f).owner(w->lifetime)
+        .onUpdate([&] { delete w; w = nullptr; })
+        .onComplete([&] { ++completes; })
+        .then(completes).to(5) // never reached: the owner is gone
+        .start();
+    engine.update(2.0f);
+    engine.update(2.0f);
+    CHECK(w == nullptr);
+    CHECK(completes == 0);
+    CHECK(engine.empty());
+}
+
+TEST(owner_on_one_step_stops_the_whole_chain) {
+    Engine engine;
+    float other = 0;
+    auto* w = new Widget;
+    engine.tween(other).to(1.0f).then(w->scale).to(3.0f).owner(w->lifetime).start();
+    engine.update(0.5f);
+    delete w;
+    engine.update(2.0f);
+    CHECK_NEAR(other, 0.5f);
+    CHECK(engine.empty());
+}
+
+TEST(lifetime_reset_stops_bound_tweens) {
+    Engine engine;
+    Widget w;
+    engine.tween(w.scale).to(2.0f).owner(w.lifetime).start();
+    engine.tween(w.alpha).to(1.0f).start(); // not bound
+    w.lifetime.reset();
+    engine.update(0.5f);
+    CHECK(w.scale == 1.0f);
+    CHECK_NEAR(w.alpha, 0.5f);
+    engine.tween(w.scale).to(2.0f).owner(w.lifetime).start(); // the new lifetime works
+    engine.update(0.5f);
+    CHECK_NEAR(w.scale, 1.5f);
+}
+
+TEST(copies_get_their_own_lifetime) {
+    Engine engine;
+    auto* original = new Widget;
+    engine.tween(original->scale).to(2.0f).owner(original->lifetime).start();
+    Widget copy = *original;
+    engine.tween(copy.scale).to(3.0f).owner(copy.lifetime).start();
+    delete original;
+    engine.update(0.5f);
+    CHECK(engine.size() == 1);
+    CHECK_NEAR(copy.scale, 1.0f + 0.5f * (3.0f - 1.0f));
+}
+
+TEST(vector_reallocation_stops_tweens_on_old_elements) {
+    Engine engine;
+    std::vector<Widget> widgets(1);
+    engine.tween(widgets[0].scale).to(2.0f).owner(widgets[0].lifetime).start();
+    widgets.reserve(widgets.capacity() * 4 + 8); // moves the element, frees the old one
+    engine.update(0.5f);                        // must not write to the freed element
+    CHECK(engine.empty());
+    CHECK(widgets[0].scale == 1.0f);
+}
+
+TEST(group_owner) {
+    Engine engine;
+    auto* w = new Widget;
+    int done = 0;
+    engine.group()
+        .add(engine.tween(w->scale).to(2.0f))
+        .add(engine.tween(w->alpha).to(1.0f))
+        .owner(w->lifetime)
+        .onComplete([&] { ++done; })
+        .start();
+    engine.update(0.5f);
+    delete w;
+    engine.update(1.0f);
+    CHECK(engine.empty());
+    CHECK(done == 0);
+}
+
+TEST(stop_tweens_of_in_a_destructor) {
+    struct Panel {
+        Engine& engine;
+        float y = 0;
+        explicit Panel(Engine& e) : engine(e) {}
+        ~Panel() { engine.stopTweensOf(y); }
+    };
+    Engine engine;
+    auto* p = new Panel(engine);
+    engine.tween(p->y).to(100.0f).start();
+    engine.update(0.5f);
+    delete p;
+    engine.update(0.5f);
+    CHECK(engine.empty());
+}
+
 } // namespace
 
 int main() {
