@@ -123,6 +123,65 @@ inline float inOutElastic(float t) {
                     : (std::pow(2.0f, -20.0f * t + 10.0f) * s) / 2.0f + 1.0f;
 }
 
+// CSS-style cubic-bezier(x1, y1, x2, y2), the curves design tools export.
+// x1 and x2 are clamped to [0, 1]. For example the CSS keywords:
+//   ease        cubicBezier(0.25f, 0.1f, 0.25f, 1.0f)
+//   ease-in     cubicBezier(0.42f, 0.0f, 1.0f, 1.0f)
+//   ease-out    cubicBezier(0.0f, 0.0f, 0.58f, 1.0f)
+//   ease-in-out cubicBezier(0.42f, 0.0f, 0.58f, 1.0f)
+class CubicBezier {
+public:
+    CubicBezier(float x1, float y1, float x2, float y2) {
+        x1 = x1 < 0.0f ? 0.0f : (x1 > 1.0f ? 1.0f : x1);
+        x2 = x2 < 0.0f ? 0.0f : (x2 > 1.0f ? 1.0f : x2);
+        cx_ = 3.0f * x1;
+        bx_ = 3.0f * (x2 - x1) - cx_;
+        ax_ = 1.0f - cx_ - bx_;
+        cy_ = 3.0f * y1;
+        by_ = 3.0f * (y2 - y1) - cy_;
+        ay_ = 1.0f - cy_ - by_;
+    }
+
+    float operator()(float x) const {
+        if (x <= 0.0f) return 0.0f;
+        if (x >= 1.0f) return 1.0f;
+        const float t = solveX(x);
+        return ((ay_ * t + by_) * t + cy_) * t;
+    }
+
+private:
+    float sampleX(float t) const { return ((ax_ * t + bx_) * t + cx_) * t; }
+    float slopeX(float t) const { return (3.0f * ax_ * t + 2.0f * bx_) * t + cx_; }
+
+    // Newton's method, falling back to bisection where the slope is flat.
+    float solveX(float x) const {
+        constexpr float epsilon = 1e-6f;
+        float t = x;
+        for (int i = 0; i < 8; ++i) {
+            const float error = sampleX(t) - x;
+            if (std::fabs(error) < epsilon) return t;
+            const float slope = slopeX(t);
+            if (std::fabs(slope) < 1e-6f) break;
+            t -= error / slope;
+        }
+        float lo = 0.0f, hi = 1.0f;
+        t = x;
+        for (int i = 0; i < 40; ++i) {
+            const float value = sampleX(t);
+            if (std::fabs(value - x) < epsilon) break;
+            (value < x ? lo : hi) = t;
+            t = (lo + hi) / 2.0f;
+        }
+        return t;
+    }
+
+    float ax_, bx_, cx_, ay_, by_, cy_;
+};
+
+inline CubicBezier cubicBezier(float x1, float y1, float x2, float y2) {
+    return CubicBezier(x1, y1, x2, y2);
+}
+
 inline float outBounce(float t) { return detail::bounce(t); }
 inline float inBounce(float t) { return 1.0f - detail::bounce(1.0f - t); }
 inline float inOutBounce(float t) {

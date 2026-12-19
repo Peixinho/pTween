@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -53,7 +54,9 @@ struct Step {
     int repeat = 0;
     bool yoyo = false;
     Ease ease = ease::linear;
-    std::function<void()> begin;      // captures the start value
+    const void* target = nullptr;     // tweened variable, or null for setters
+    bool overwrite = false;
+    std::function<void()> begin;      // captures the start value (once)
     std::function<void(float)> apply; // writes the value for an eased progress
     Callback onStart;
     Callback onUpdate;
@@ -66,10 +69,15 @@ struct Chain {
     float delayLeft = 0.0f;
     float elapsed = 0.0f;
     std::int64_t iteration = 0;
+    float timeScale = 1.0f;
     bool entered = false;
     bool paused = false;
     bool alive = true;
+    bool finishing = false; // finish(): run to the end now
+    bool silent = false;    // seek(): no callbacks
 };
+
+inline float sanitizeTime(float t) { return (t > 0.0f && std::isfinite(t)) ? t : 0.0f; }
 
 template <class T> T lerp(const T& a, const T& b, float e) {
     if constexpr (std::is_integral_v<T>) {
@@ -88,6 +96,8 @@ public:
 
     std::uint64_t add(std::vector<Step> steps) {
         assert(!steps.empty());
+        for (const Step& s : steps)
+            if (s.overwrite && s.target) stopTarget(s.target);
         Chain chain;
         chain.delayLeft = steps.front().delay;
         chain.steps = std::move(steps);
@@ -108,9 +118,34 @@ public:
         if (!updating_) chains_.erase(it);
     }
 
+    // Stops every tween whose chain touches the given variable.
+    void stopTarget(const void* target) {
+        for (auto it = chains_.begin(); it != chains_.end();) {
+            bool touches = false;
+            for (const Step& s : it->second.steps) touches = touches || s.target == target;
+            if (touches) {
+                it->second.alive = false;
+                if (!updating_) {
+                    it = chains_.erase(it);
+                    continue;
+                }
+            }
+            ++it;
+        }
+    }
+
+    bool hasTarget(const void* target) const {
+        for (const auto& kv : chains_) {
+            if (!kv.second.alive) continue;
+            for (const Step& s : kv.second.steps)
+                if (s.target == target) return true;
+        }
+        return false;
+    }
+
     void update(float dt) {
-        if (updating_) return;       // update() called from a callback: ignored
-        if (!(dt > 0.0f)) dt = 0.0f; // ignores negative and NaN
+        if (updating_) return; // update() called from a callback: ignored
+        dt = sanitizeTime(dt) * timeScale_;
         // Callbacks may add, stop or clear tweens while we iterate. std::map
         // nodes stay put on insertion, and removals are deferred to purge().
         Guard guard(*this);
@@ -119,9 +154,38 @@ public:
         for (const auto& kv : chains_) ids.push_back(kv.first);
         for (std::uint64_t id : ids) {
             Chain* chain = find(id);
-            if (chain && !chain->paused) advance(*chain, dt);
+            if (chain && !chain->paused) advance(*chain, sanitizeTime(dt * chain->timeScale));
         }
     }
+
+    // Runs a chain to its end right now, firing the remaining callbacks.
+    // Infinite repeats end after the current play.
+    void finish(std::uint64_t id) {
+        Chain* c = find(id);
+        if (!c || c->finishing) return;
+        Guard guard(*this);
+        c->finishing = true;
+        advance(*c, std::numeric_limits<float>::infinity());
+    }
+
+    // Moves a chain to `time` (in its own seconds, delays included) without
+    // firing callbacks. Seeking past the end finishes the chain.
+    void seek(std::uint64_t id, float time) {
+        Chain* c = find(id);
+        if (!c || c->finishing || c->silent || !std::isfinite(time)) return;
+        Guard guard(*this);
+        c->current = 0;
+        c->entered = false;
+        c->elapsed = 0.0f;
+        c->iteration = 0;
+        c->delayLeft = c->steps.front().delay;
+        c->silent = true;
+        advance(*c, sanitizeTime(time));
+        c->silent = false;
+    }
+
+    void setTimeScale(float scale) { timeScale_ = sanitizeTime(scale); }
+    float timeScale() const { return timeScale_; }
 
     void setPausedAll(bool paused) {
         for (auto& kv : chains_) kv.second.paused = paused;
@@ -142,13 +206,16 @@ public:
     }
 
 private:
+    // Defers removals while chains are being advanced. Nests safely.
     struct Guard {
-        explicit Guard(Registry& r) : r_(r) { r_.updating_ = true; }
+        explicit Guard(Registry& r) : r_(r), outer_(!r.updating_) { r_.updating_ = true; }
         ~Guard() {
+            if (!outer_) return;
             r_.updating_ = false;
             r_.purge();
         }
         Registry& r_;
+        bool outer_;
     };
 
     void purge() {
@@ -163,7 +230,13 @@ private:
         s.apply(e);
     }
 
-    static bool interrupted(const Chain& c) { return !c.alive || c.paused; }
+    static bool interrupted(const Chain& c) {
+        return !c.alive || (c.paused && !c.finishing && !c.silent);
+    }
+
+    static void fire(const Chain& c, const Callback& fn) {
+        if (fn && !c.silent) fn();
+    }
 
     // Advances one chain by dt, carrying leftover time across iterations and
     // steps so a long frame lands exactly where it should.
@@ -185,7 +258,7 @@ private:
                 c.iteration = 0;
                 s.begin();
                 applyAt(s, c, 0.0f);
-                if (s.onStart) s.onStart();
+                fire(c, s.onStart);
                 if (interrupted(c)) return;
             }
 
@@ -193,34 +266,41 @@ private:
             if (remaining < left) {
                 c.elapsed += remaining;
                 applyAt(s, c, c.elapsed / s.duration);
-                if (s.onUpdate) s.onUpdate();
+                fire(c, s.onUpdate);
                 return;
             }
 
             remaining -= left;
             c.elapsed = s.duration;
+            if (c.finishing && s.repeat != infinite) c.iteration = s.repeat; // land on the final play
             applyAt(s, c, 1.0f);
-            if (s.onUpdate) s.onUpdate();
+            fire(c, s.onUpdate);
             if (interrupted(c)) return;
 
             const bool forever = s.repeat == infinite && s.duration > 0.0f;
-            if (forever || c.iteration < s.repeat) {
+            if (!c.finishing && (forever || c.iteration < s.repeat)) {
                 ++c.iteration;
                 c.elapsed = 0.0f;
-                // Skip whole iterations in one go, so a huge dt (an app that
-                // was suspended, say) cannot spin here for millions of loops.
+                // Skip whole plays in one go, so a huge dt (an app that was
+                // suspended, say) cannot spin here for millions of loops.
                 if (s.duration > 0.0f && remaining >= s.duration) {
-                    std::int64_t whole = static_cast<std::int64_t>(remaining / s.duration);
-                    if (!forever) whole = std::min<std::int64_t>(whole, s.repeat - c.iteration);
-                    if (whole > 0) {
-                        c.iteration += whole;
-                        remaining = std::max(0.0f, remaining - static_cast<float>(whole) * s.duration);
+                    const double d = s.duration;
+                    const double plays = std::floor(static_cast<double>(remaining) / d);
+                    if (forever) {
+                        // Only the parity matters for yoyo.
+                        c.iteration += std::fmod(plays, 2.0) != 0.0 ? 1 : 0;
+                        remaining = static_cast<float>(std::fmod(static_cast<double>(remaining), d));
+                    } else {
+                        const double skip = std::min(plays, static_cast<double>(s.repeat - c.iteration));
+                        c.iteration += static_cast<std::int64_t>(skip);
+                        remaining = static_cast<float>(
+                            std::max(0.0, static_cast<double>(remaining) - skip * d));
                     }
                 }
                 continue;
             }
 
-            if (s.onComplete) s.onComplete();
+            fire(c, s.onComplete);
             if (!c.alive) return;
             if (c.current + 1 >= c.steps.size()) {
                 c.alive = false;
@@ -229,12 +309,13 @@ private:
             ++c.current;
             c.entered = false;
             c.delayLeft = c.steps[c.current].delay;
-            if (c.paused) return;
+            if (interrupted(c)) return;
         }
     }
 
     std::map<std::uint64_t, Chain> chains_;
     std::uint64_t nextId_ = 1;
+    float timeScale_ = 1.0f;
     bool updating_ = false;
 };
 
@@ -255,6 +336,24 @@ public:
     // Stops where it is. No further callbacks fire.
     void stop() {
         if (auto r = registry_.lock()) r->stop(id_);
+    }
+    // Jumps to the end now, firing the remaining callbacks. A tween that
+    // repeats forever ends after its current play.
+    void finish() {
+        if (auto r = registry_.lock()) r->finish(id_);
+    }
+    // Moves to `seconds` from the start (delays included) without firing
+    // callbacks. Seeking past the end finishes the tween silently.
+    void seek(float seconds) {
+        if (auto r = registry_.lock()) r->seek(id_, seconds);
+    }
+    // Speed of this tween: 1 is normal, 0.5 half speed, 2 double speed.
+    void setTimeScale(float scale) {
+        if (detail::Chain* c = chain()) c->timeScale = detail::sanitizeTime(scale);
+    }
+    float timeScale() const {
+        const detail::Chain* c = chain();
+        return c ? c->timeScale : 1.0f;
     }
     bool isActive() const { return chain() != nullptr; }
     bool isPaused() const {
@@ -318,6 +417,12 @@ public:
         step_.yoyo = enabled;
         return *this;
     }
+    // Stop every other tween of this variable when this one starts. Ideal for
+    // UI states such as hover in/out. No effect on setter tweens.
+    TweenBuilder& overwrite(bool enabled = true) {
+        step_.overwrite = enabled;
+        return *this;
+    }
     TweenBuilder& onStart(Callback fn) {
         step_.onStart = std::move(fn);
         return *this;
@@ -368,8 +473,10 @@ private:
     std::vector<detail::Step> withThis() const {
         std::vector<detail::Step> steps = before_;
         detail::Step s = step_;
+        s.target = target_;
         auto v = std::make_shared<Values>(Values{target_, setter_, from_, to_, {}, {}});
         s.begin = [v] {
+            if (v->a) return; // already captured (seek() replays steps)
             if (v->from) {
                 v->a = v->from;
             } else if (v->target) {
@@ -420,6 +527,14 @@ public:
 
     // Advance every running tween by dt (seconds since the last update).
     void update(float dt) { registry_->update(dt); }
+
+    // Stop every tween of a variable, and whether any is running.
+    template <class T> void stopTweensOf(const T& target) { registry_->stopTarget(&target); }
+    template <class T> bool isTweening(const T& target) const { return registry_->hasTarget(&target); }
+
+    // Speed of every tween in this engine: 1 normal, 0.2 slow motion, 0 frozen.
+    void setTimeScale(float scale) { registry_->setTimeScale(scale); }
+    float timeScale() const { return registry_->timeScale(); }
 
     void pauseAll() { registry_->setPausedAll(true); }
     void resumeAll() { registry_->setPausedAll(false); }

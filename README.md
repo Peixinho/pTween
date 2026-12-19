@@ -1,6 +1,6 @@
 # pTween
 
-A small, header-only tweening library for C++17.
+A small, header-only tweening library for C++17, made for UI animation and 2D games.
 
 ```cpp
 #include <ptween/ptween.hpp>
@@ -17,7 +17,9 @@ engine.update(deltaSeconds);
 - **Header-only, no dependencies.** Copy `include/` into your project or use CMake.
 - **Safe by design.** The engine owns every tween. `start()` returns a `Handle` that you can keep and use safely after the tween ends, after it is stopped, and even after the engine is destroyed. Tweens can be started, stopped or cleared from inside their own callbacks.
 - **Tweens any value type** with `a + (b - a) * t`: `float`, `double`, `int` (rounded), or your own vector and colour types.
-- **31 easing functions** (Penner's equations), or pass any `float(float)` function or lambda.
+- **31 easing functions** (Penner's equations), CSS-style `cubicBezier`, or any `float(float)` function or lambda.
+- **Built for UI:** `overwrite()` stops older tweens of the same value, so fast hover in/out never fights.
+- **Built for games:** time scale per engine and per tween for slow motion and pausing, plus `finish()` and `seek()` to skip or scrub.
 - **Chains, delays, repeats and yoyo**, with leftover frame time carried over, so a long frame lands exactly where it should.
 
 ## Using it
@@ -33,7 +35,7 @@ After `cmake --install`, `find_package(ptween 2 REQUIRED)` works too.
 
 ### Without CMake
 
-Add `include/` to your include path. Both headers together are about 600 lines.
+Add `include/` to your include path. Both headers together are about 750 lines.
 
 ## Guide
 
@@ -99,17 +101,50 @@ ptween::Handle h = engine.tween(x).to(1.0f).start();
 
 h.pause();
 h.resume();
-h.stop();          // stops where it is; no more callbacks
-h.isActive();      // false once finished or stopped
+h.stop();              // stops where it is; no more callbacks
+h.finish();            // jumps to the end now and fires the remaining callbacks
+h.seek(0.75f);         // moves to 0.75s from the start, without callbacks
+h.setTimeScale(0.5f);  // this tween at half speed
+h.isActive();          // false once finished or stopped
 h.isPaused();
 
 engine.pauseAll();
 engine.resumeAll();
-engine.clear();    // stop everything
-engine.size();     // tweens (chains) still running
+engine.clear();              // stop everything
+engine.stopTweensOf(x);      // stop every tween (chain) that touches x
+engine.isTweening(x);
+engine.setTimeScale(0.2f);   // slow motion for the whole engine
+engine.size();               // tweens (chains) still running
 ```
 
-A handle controls the whole chain it was started from.
+A handle controls the whole chain it was started from. `finish()` on a tween that repeats forever ends it after its current play. `seek()` counts delays, and seeking past the end finishes the tween silently.
+
+### UI: hover, press and other states
+
+When a value can be retargeted at any moment, use `overwrite()`. Starting the new tween stops every older tween of the same variable, so the two never fight:
+
+```cpp
+void onHover(bool hovered) {
+    engine.tween(button.scale).to(hovered ? 1.1f : 1.0f).duration(0.15f)
+          .ease(ptween::ease::outQuad).overwrite().start();
+}
+```
+
+The new tween starts from wherever the old one left off. `overwrite()` works on variables; setter tweens have no variable to compare, so use a handle's `stop()` for those.
+
+### Games: slow motion, pausing and skipping
+
+Use one engine for gameplay and one for the UI, so the menu keeps animating while the game is paused:
+
+```cpp
+ptween::Engine game, ui;
+
+game.setTimeScale(paused ? 0.0f : 1.0f);  // or 0.2f for bullet time
+game.update(dt);
+ui.update(dt);
+```
+
+To let the player skip a cutscene or an intro animation, call `handle.finish()`. Every value lands on its final state and the remaining `onComplete` callbacks still run.
 
 ### Value types
 
@@ -128,7 +163,16 @@ struct Vec2 {
 
 ### Easing
 
-`linear`, then `in`, `out` and `inOut` versions of `Quad`, `Cubic`, `Quart`, `Quint`, `Sine`, `Expo`, `Circ`, `Back`, `Elastic` and `Bounce`, for example `ptween::ease::outBack`. Every one returns exactly 0 at the start and exactly 1 at the end. Custom easing:
+`linear`, then `in`, `out` and `inOut` versions of `Quad`, `Cubic`, `Quart`, `Quint`, `Sine`, `Expo`, `Circ`, `Back`, `Elastic` and `Bounce`, for example `ptween::ease::outBack`. Every one returns exactly 0 at the start and exactly 1 at the end.
+
+`cubicBezier(x1, y1, x2, y2)` takes the same four numbers as CSS `cubic-bezier()`, so you can paste curves from Figma, CSS or cubic-bezier.com:
+
+```cpp
+.ease(ptween::ease::cubicBezier(0.25f, 0.1f, 0.25f, 1.0f))    // CSS "ease"
+.ease(ptween::ease::cubicBezier(0.34f, 1.56f, 0.64f, 1.0f))   // springy overshoot
+```
+
+Custom easing:
 
 ```cpp
 .ease([](float t) { return t * t * (3.0f - 2.0f * t); })   // smoothstep
@@ -163,6 +207,7 @@ Version 2 is a rewrite with a new API.
 | `pTweenStep(absoluteTime)` | `engine.update(deltaTime)` |
 | `pTween::Destroy(tween)` | `handle.stop()` |
 | `pTweenDeleteAllTweens()` | `engine.clear()` |
+| `pTweenPauseAllTweens()` / `pTweenResumeAllTweens()` | `engine.pauseAll()` / `engine.resumeAll()` |
 
 The library no longer depends on FastDelegate or Signal, so it is now MIT-licensed throughout. The easing equations are Robert Penner's, under the BSD licence included in `LICENSE`.
 

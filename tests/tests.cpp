@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -456,6 +457,252 @@ TEST(bad_input_is_harmless) {
     engine.update(1.0f);
     CHECK(x == 1.0f);
     CHECK(engine.empty());
+}
+
+// --- Overwrite ---------------------------------------------------------------
+
+TEST(overwrite_stops_older_tweens_of_the_same_variable) {
+    Engine engine;
+    float scale = 1.0f, other = 0.0f;
+    int oldCompletes = 0;
+    auto hoverIn = engine.tween(scale).to(1.2f).onComplete([&] { ++oldCompletes; }).start();
+    auto unrelated = engine.tween(other).to(1.0f).start();
+    engine.update(0.5f);
+    auto hoverOut = engine.tween(scale).to(1.0f).duration(0.5f).overwrite().start();
+    CHECK(!hoverIn.isActive());
+    CHECK(unrelated.isActive());
+    CHECK(hoverOut.isActive());
+    engine.update(0.25f);
+    CHECK_NEAR(scale, 1.05f); // halfway from 1.1 back to 1.0, no fighting
+    engine.update(1.0f);
+    CHECK(scale == 1.0f);
+    CHECK(oldCompletes == 0);
+}
+
+TEST(without_overwrite_tweens_stack) {
+    Engine engine;
+    float x = 0;
+    engine.tween(x).to(1.0f).start();
+    engine.tween(x).to(2.0f).start();
+    CHECK(engine.size() == 2);
+}
+
+TEST(overwrite_from_inside_the_overwritten_tweens_callback) {
+    Engine engine;
+    float x = 0;
+    int updates = 0;
+    engine.tween(x).to(1.0f).onUpdate([&] {
+        if (++updates == 1) engine.tween(x).to(-1.0f).overwrite().start();
+    }).start();
+    engine.update(0.5f);
+    engine.update(0.5f);
+    CHECK(updates == 1);
+    CHECK_NEAR(x, -0.25f); // new tween: 0.5 -> -1 over 1s, half a second in
+}
+
+TEST(stop_tweens_of_and_is_tweening) {
+    Engine engine;
+    float x = 0, y = 0;
+    engine.tween(x).to(1.0f).then(y).to(1.0f).start();
+    engine.tween(y).to(5.0f).start();
+    CHECK(engine.isTweening(x));
+    CHECK(engine.isTweening(y));
+    engine.stopTweensOf(x); // stops the chain that touches x
+    CHECK(!engine.isTweening(x));
+    CHECK(engine.isTweening(y));
+    CHECK(engine.size() == 1);
+}
+
+// --- Time scale --------------------------------------------------------------
+
+TEST(engine_time_scale) {
+    Engine engine;
+    float x = 0;
+    engine.tween(x).to(10.0f).start();
+    engine.setTimeScale(0.5f);
+    engine.update(1.0f);
+    CHECK_NEAR(x, 5.0f);
+    engine.setTimeScale(0.0f);
+    engine.update(1.0f);
+    CHECK_NEAR(x, 5.0f);
+    engine.setTimeScale(-3.0f); // treated as 0
+    CHECK(engine.timeScale() == 0.0f);
+    engine.setTimeScale(2.0f);
+    engine.update(0.25f);
+    CHECK_NEAR(x, 10.0f);
+}
+
+TEST(handle_time_scale) {
+    Engine engine;
+    float slow = 0, normal = 0;
+    auto h = engine.tween(slow).to(10.0f).start();
+    engine.tween(normal).to(10.0f).start();
+    h.setTimeScale(0.25f);
+    CHECK(h.timeScale() == 0.25f);
+    engine.update(0.8f);
+    CHECK_NEAR(slow, 2.0f);
+    CHECK_NEAR(normal, 8.0f);
+}
+
+TEST(separate_engines_for_game_and_ui) {
+    Engine game, ui;
+    float enemy = 0, menu = 0;
+    game.tween(enemy).to(1.0f).start();
+    ui.tween(menu).to(1.0f).start();
+    game.setTimeScale(0.0f); // game paused, menu still animates
+    game.update(0.5f);
+    ui.update(0.5f);
+    CHECK(enemy == 0.0f);
+    CHECK_NEAR(menu, 0.5f);
+}
+
+// --- Finish and seek ---------------------------------------------------------
+
+TEST(finish_jumps_to_end_and_fires_callbacks) {
+    Engine engine;
+    float x = 0, y = 0;
+    std::string log;
+    auto h = engine.tween(x).to(10.0f).onComplete([&] { log += "x"; })
+                 .then(y).to(5.0f).delay(3.0f).onStart([&] { log += "S"; })
+                 .onComplete([&] { log += "y"; })
+                 .start();
+    engine.update(0.5f);
+    h.finish();
+    CHECK(x == 10.0f);
+    CHECK(y == 5.0f);
+    CHECK(log == "xSy");
+    CHECK(!h.isActive());
+    CHECK(engine.empty());
+}
+
+TEST(finish_lands_on_the_final_yoyo_value) {
+    Engine engine;
+    float x = 0;
+    auto h = engine.tween(x).from(0.0f).to(10.0f).repeat(3).yoyo().start();
+    engine.update(0.5f);
+    h.finish();
+    CHECK(x == 0.0f); // 4 plays, the last one backwards
+}
+
+TEST(finish_ends_an_infinite_tween) {
+    Engine engine;
+    float x = 0;
+    auto h = engine.tween(x).from(0.0f).to(10.0f).repeat(infinite).start();
+    engine.update(0.5f);
+    h.finish();
+    CHECK(x == 10.0f);
+    CHECK(!h.isActive());
+}
+
+TEST(finish_works_while_paused_and_from_a_callback) {
+    Engine engine;
+    float x = 0, y = 0;
+    auto h = engine.tween(x).to(1.0f).start();
+    h.pause();
+    h.finish();
+    CHECK(x == 1.0f);
+    Handle self;
+    self = engine.tween(y).to(1.0f).onUpdate([&] { self.finish(); }).start();
+    engine.update(0.1f);
+    CHECK(y == 1.0f);
+    CHECK(engine.empty());
+}
+
+TEST(seek_moves_both_ways_without_callbacks) {
+    Engine engine;
+    float x = 0, y = 0;
+    int callbacks = 0;
+    auto count = [&] { ++callbacks; };
+    auto h = engine.tween(x).from(0.0f).to(10.0f).onStart(count).onUpdate(count).onComplete(count)
+                 .then(y).to(10.0f).onStart(count).onUpdate(count)
+                 .start();
+    h.seek(1.5f);
+    CHECK(x == 10.0f);
+    CHECK_NEAR(y, 5.0f);
+    h.seek(0.25f);
+    CHECK_NEAR(x, 2.5f);
+    CHECK_NEAR(y, 5.0f); // the second tween has not started again yet
+    CHECK(callbacks == 0);
+    engine.update(0.25f); // playback continues from the seek point
+    CHECK_NEAR(x, 5.0f);
+    CHECK(callbacks == 1);
+}
+
+TEST(seek_keeps_the_captured_start_value) {
+    Engine engine;
+    float x = 4;
+    auto h = engine.tween(x).to(8.0f).start();
+    engine.update(0.5f);
+    CHECK_NEAR(x, 6.0f);
+    h.seek(0.0f);
+    CHECK_NEAR(x, 4.0f); // not 6: the start value was captured when it began
+}
+
+TEST(seek_past_the_end_finishes_silently) {
+    Engine engine;
+    float x = 0;
+    int completes = 0;
+    auto h = engine.tween(x).to(1.0f).onComplete([&] { ++completes; }).start();
+    h.seek(5.0f);
+    CHECK(x == 1.0f);
+    CHECK(completes == 0);
+    CHECK(!h.isActive());
+    h.seek(0.0f); // no-op once finished
+}
+
+TEST(seek_into_a_delay_and_repeats) {
+    Engine engine;
+    float x = 0;
+    auto h = engine.tween(x).from(0.0f).to(10.0f).delay(1.0f).repeat(infinite).yoyo().start();
+    h.seek(0.5f);
+    CHECK(x == 0.0f);
+    h.seek(1.0f + 3.25f); // the delay, three full plays, then 0.25s into the fourth
+    CHECK_NEAR(x, 7.5f);  // the fourth play runs backwards: 1 - 0.25
+    CHECK(h.isActive());
+}
+
+// --- Cubic bezier ------------------------------------------------------------
+
+TEST(cubic_bezier) {
+    const Ease linear = ease::cubicBezier(0.0f, 0.0f, 1.0f, 1.0f);
+    for (int i = 0; i <= 10; ++i) {
+        const float t = static_cast<float>(i) / 10.0f;
+        CHECK_NEAR(linear(t), t);
+    }
+    const Ease cssEase = ease::cubicBezier(0.25f, 0.1f, 0.25f, 1.0f);
+    CHECK(cssEase(0.0f) == 0.0f);
+    CHECK(cssEase(1.0f) == 1.0f);
+    CHECK_NEAR(cssEase(0.5f), 0.8024034f);
+    const Ease overshoot = ease::cubicBezier(0.34f, 1.56f, 0.64f, 1.0f);
+    CHECK(overshoot(0.6f) > 1.0f);
+    const Ease flat = ease::cubicBezier(1.0f, 0.0f, 0.0f, 1.0f); // zero slope mid-curve
+    CHECK_NEAR(flat(0.5f), 0.5f);
+    float prev = 0.0f;
+    for (int i = 1; i <= 100; ++i) {
+        const float v = flat(static_cast<float>(i) / 100.0f);
+        CHECK(v >= prev - 1e-5f);
+        prev = v;
+    }
+}
+
+TEST(cubic_bezier_in_a_tween) {
+    Engine engine;
+    float x = 0;
+    engine.tween(x).to(100.0f).ease(ease::cubicBezier(0.25f, 0.1f, 0.25f, 1.0f)).start();
+    engine.update(0.5f);
+    CHECK(std::fabs(x - 80.24034f) < 1e-2f);
+}
+
+TEST(infinite_and_huge_frame_times_are_safe) {
+    Engine engine;
+    float x = 0;
+    engine.tween(x).from(0.0f).to(1.0f).duration(1e-6f).repeat(infinite).yoyo().start();
+    engine.update(std::numeric_limits<float>::infinity());
+    engine.update(std::numeric_limits<float>::max());
+    engine.setTimeScale(std::numeric_limits<float>::max());
+    engine.update(1.0e30f);
+    CHECK(x >= 0.0f && x <= 1.0f);
+    CHECK(engine.size() == 1);
 }
 
 } // namespace
