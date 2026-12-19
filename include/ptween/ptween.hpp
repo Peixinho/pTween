@@ -152,6 +152,32 @@ template <class T> T lerp(const T& a, const T& b, float e) {
     }
 }
 
+// Path sampling for along() + track(). Specialized so that types which
+// cannot form a Path (ints, colours) never name Path<T> at all: MSVC would
+// otherwise instantiate it from a discarded if-constexpr branch.
+// Returns the point and heading (radians) at eased progress e, or nothing
+// when there is no path.
+template <class T, bool = canPath<T>> struct PathMotion {
+    static std::optional<std::pair<T, float>> sample(const std::shared_ptr<const void>&,
+                                                      const std::optional<T>&, float) {
+        return std::nullopt;
+    }
+};
+template <class T> struct PathMotion<T, true> {
+    static std::optional<std::pair<T, float>> sample(const std::shared_ptr<const void>& erased,
+                                                      const std::optional<T>& end, float e) {
+        if (!erased) return std::nullopt;
+        const auto& path = *static_cast<const Path<T>*>(erased.get());
+        const Path<T> current = end ? path.withEnd(*end) : path;
+        float heading = 0.0f;
+        if constexpr (HasXY<T>::value) {
+            const T d = current.tangent(e < 0.0f ? 0.0f : (e > 1.0f ? 1.0f : e));
+            heading = std::atan2(static_cast<float>(d.y), static_cast<float>(d.x));
+        }
+        return std::make_pair(current.sample(e), heading);
+    }
+};
+
 // All tween state for one Engine. Handles and builders reach it through a
 // weak_ptr, so they never outlive it unsafely.
 //
@@ -782,7 +808,7 @@ private:
     // std::function so tweens of types that cannot form a Path (colours,
     // say) never instantiate one. A factory, because each start() needs its
     // own last-known-target state.
-    std::shared_ptr<const Path<T>> path_;
+    std::shared_ptr<const void> path_; // a Path<T>, type-erased (see detail::PathMotion)
     const T* tracked_ = nullptr;
     std::weak_ptr<char> trackLife_;
     bool trackGuarded_ = false; // track() was given the target's Lifetime
@@ -810,17 +836,9 @@ private:
                         lostNow = true;
                     }
                 }
+                if (auto onPath = detail::PathMotion<T>::sample(path, live->last, e))
+                    return MotionResult{onPath->first, onPath->second, lostNow};
                 float heading = 0.0f;
-                if constexpr (detail::canPath<T>) {
-                    if (path) {
-                        const Path<T> current = live->last ? path->withEnd(*live->last) : *path;
-                        if constexpr (detail::HasXY<T>::value) {
-                            const T d = current.tangent(e < 0.0f ? 0.0f : (e > 1.0f ? 1.0f : e));
-                            heading = std::atan2(static_cast<float>(d.y), static_cast<float>(d.x));
-                        }
-                        return MotionResult{current.sample(e), heading, lostNow};
-                    }
-                }
                 // track() alone: a straight line to wherever the target is now.
                 // Works for any tweenable type, colours and ints included.
                 const T end = live->last ? *live->last : start;
