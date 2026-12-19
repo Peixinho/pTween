@@ -31,7 +31,7 @@
 #include <vector>
 
 #define PTWEEN_VERSION_MAJOR 2
-#define PTWEEN_VERSION_MINOR 0
+#define PTWEEN_VERSION_MINOR 1
 #define PTWEEN_VERSION_PATCH 0
 
 namespace ptween {
@@ -48,6 +48,27 @@ class Handle;
 class GroupBuilder;
 template <class T> class TweenBuilder;
 
+// How values of type T are blended: a + (b - a) * e by default, rounded for
+// integers. Specialize it for types that need something else, such as
+// rotations, which should slerp:
+//
+//     template <> struct ptween::Interpolate<Quat> {
+//         static Quat lerp(const Quat& a, const Quat& b, float e) { return slerp(a, b, e); }
+//     };
+//
+// e is the eased progress. It can leave [0, 1] with back and elastic easings.
+// Paths (along()) are not affected: they need + - and * float.
+template <class T, class = void> struct Interpolate {
+    static T lerp(const T& a, const T& b, float e) {
+        if constexpr (std::is_integral_v<T>) {
+            return static_cast<T>(std::llround(static_cast<double>(a) +
+                                               (static_cast<double>(b) - static_cast<double>(a)) * e));
+        } else {
+            return static_cast<T>(a + (b - a) * e);
+        }
+    }
+};
+
 // Put one in any object whose members you tween, and bind the tweens to it
 // with owner(). When the object is destroyed, those tweens stop: they never
 // write to its memory or call its callbacks again.
@@ -60,6 +81,9 @@ template <class T> class TweenBuilder;
 //
 // Copies and moves get a fresh Lifetime, so tweens stay bound to the object
 // they were started on.
+//
+// Objects already held by std::shared_ptr need no Lifetime: pass the
+// shared_ptr (or a weak_ptr) to owner() instead.
 class Lifetime {
 public:
     Lifetime() : token_(std::make_shared<char>()) {}
@@ -75,13 +99,14 @@ public:
 private:
     template <class> friend class TweenBuilder;
     friend class GroupBuilder;
-    std::shared_ptr<char> token_;
+    std::shared_ptr<const void> token_;
 };
 
 namespace detail {
 
-// Lifetimes a tween is bound to. It stops when any of them is destroyed.
-using Owners = std::vector<std::weak_ptr<char>>;
+// Lifetimes (or shared objects) a tween is bound to. It stops when any of
+// them is destroyed. An empty weak_ptr counts as destroyed.
+using Owners = std::vector<std::weak_ptr<const void>>;
 
 inline bool anyGone(const Owners& owners) {
     for (const auto& o : owners)
@@ -143,14 +168,7 @@ struct Group {
 
 inline float sanitizeTime(float t) { return (t > 0.0f && std::isfinite(t)) ? t : 0.0f; }
 
-template <class T> T lerp(const T& a, const T& b, float e) {
-    if constexpr (std::is_integral_v<T>) {
-        return static_cast<T>(std::llround(static_cast<double>(a) +
-                                           (static_cast<double>(b) - static_cast<double>(a)) * e));
-    } else {
-        return static_cast<T>(a + (b - a) * e);
-    }
-}
+template <class T> T lerp(const T& a, const T& b, float e) { return Interpolate<T>::lerp(a, b, e); }
 
 // Path sampling for along() + track(). Specialized so that types which
 // cannot form a Path (ints, colours) never name Path<T> at all: MSVC would
@@ -649,6 +667,17 @@ public:
         step_.owners.push_back(lifetime.token_);
         return *this;
     }
+    // As above, for objects held by std::shared_ptr: the tween stops when the
+    // object is destroyed. Holds only a weak_ptr, so it never keeps it alive.
+    // A null pointer or an expired weak_ptr stops the tween at once.
+    template <class U> TweenBuilder& owner(const std::shared_ptr<U>& object) {
+        step_.owners.emplace_back(std::shared_ptr<const void>(object));
+        return *this;
+    }
+    template <class U> TweenBuilder& owner(const std::weak_ptr<U>& object) {
+        step_.owners.emplace_back(std::weak_ptr<const void>(object));
+        return *this;
+    }
     // Move along a curved path instead of from() -> to(). The path is copied,
     // so changing it later does not affect this tween. Easing still applies:
     // it controls how fast the target travels along the path.
@@ -676,11 +705,14 @@ public:
     // goes, the tween stops reading the target, carries on to its last known
     // position, and calls onTargetLost() once (if set).
     TweenBuilder& track(const T& target, const Lifetime& lifetime) {
-        tracked_ = &target;
-        trackLife_ = lifetime.token_;
-        trackGuarded_ = true;
-        makeMotion();
-        return *this;
+        return trackGuardedBy(target, lifetime.token_);
+    }
+    // As track(), for a target inside an object held by std::shared_ptr.
+    template <class U> TweenBuilder& track(const T& target, const std::shared_ptr<U>& object) {
+        return trackGuardedBy(target, std::shared_ptr<const void>(object));
+    }
+    template <class U> TweenBuilder& track(const T& target, const std::weak_ptr<U>& object) {
+        return trackGuardedBy(target, std::weak_ptr<const void>(object));
     }
     // Called once when a tracked target's Lifetime is destroyed. Stop the
     // tween here to make the missile explode, or leave it to fly on.
@@ -733,6 +765,13 @@ public:
     }
 
 private:
+    TweenBuilder& trackGuardedBy(const T& target, std::weak_ptr<const void> life) {
+        tracked_ = &target;
+        trackLife_ = std::move(life);
+        trackGuarded_ = true;
+        makeMotion();
+        return *this;
+    }
     friend class Engine;
     friend class GroupBuilder;
     template <class> friend class TweenBuilder;
@@ -810,7 +849,7 @@ private:
     // own last-known-target state.
     std::shared_ptr<const void> path_; // a Path<T>, type-erased (see detail::PathMotion)
     const T* tracked_ = nullptr;
-    std::weak_ptr<char> trackLife_;
+    std::weak_ptr<const void> trackLife_;
     bool trackGuarded_ = false; // track() was given the target's Lifetime
     Callback onTargetLost_;
     std::function<Motion()> motionFactory_;
@@ -874,6 +913,15 @@ public:
     // Stops every member when `lifetime` is destroyed (onComplete won't fire).
     GroupBuilder& owner(const Lifetime& lifetime) {
         owners_.push_back(lifetime.token_);
+        return *this;
+    }
+    // As above, for objects held by std::shared_ptr (only a weak_ptr is kept).
+    template <class U> GroupBuilder& owner(const std::shared_ptr<U>& object) {
+        owners_.emplace_back(std::shared_ptr<const void>(object));
+        return *this;
+    }
+    template <class U> GroupBuilder& owner(const std::weak_ptr<U>& object) {
+        owners_.emplace_back(std::weak_ptr<const void>(object));
         return *this;
     }
     // Fires once every member has ended. Not if the group is stopped,

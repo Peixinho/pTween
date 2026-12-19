@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -1402,6 +1403,125 @@ TEST(swarm_of_homing_missiles) {
         engine.update(1.0f / 20.0f);
     }
     CHECK(hits == -8); // every missile hit, then the group completed
+}
+
+// A rotation type with no + - * operators, blended by a custom Interpolate.
+struct Quat {
+    float x = 0, y = 0, z = 0, w = 1;
+};
+} // namespace
+
+template <> struct ptween::Interpolate<Quat> {
+    static Quat lerp(const Quat& a, const Quat& b, float e) {
+        // Spherical linear interpolation (shortest arc).
+        float d = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+        Quat c = b;
+        if (d < 0.0f) {
+            d = -d;
+            c = Quat{-b.x, -b.y, -b.z, -b.w};
+        }
+        float ka = 1.0f - e, kb = e;
+        if (d < 0.9995f) {
+            const float th = std::acos(d);
+            ka = std::sin((1.0f - e) * th) / std::sin(th);
+            kb = std::sin(e * th) / std::sin(th);
+        }
+        return Quat{ka * a.x + kb * c.x, ka * a.y + kb * c.y, ka * a.z + kb * c.z, ka * a.w + kb * c.w};
+    }
+};
+
+namespace {
+
+static_assert(!ptween::detail::canPath<Quat>, "no arithmetic, so no paths");
+bool near(float a, float b) { return std::fabs(a - b) < 1e-4f; }
+
+TEST(custom_interpolate_slerps_rotations) {
+    ptween::Engine engine;
+    Quat q; // identity
+    const float h = std::sqrt(0.5f);
+    engine.tween(q).to(Quat{0, 0, 1, 0}).duration(1.0f).start(); // 180 degrees about z
+    engine.update(0.5f);
+    CHECK(near(q.z, h) && near(q.w, h)); // 90 degrees: still unit length, unlike a plain lerp
+    engine.update(0.5f);
+    CHECK(near(q.z, 1.0f) && near(q.w, 0.0f));
+    // Setter tweens use it too.
+    Quat got;
+    engine.tween<Quat>([&](const Quat& v) { got = v; }).from(Quat{}).to(Quat{0, 0, 1, 0}).start();
+    engine.update(0.5f);
+    CHECK(near(got.z, h) && near(got.w, h));
+}
+
+TEST(owner_shared_ptr_stops_on_destroy) {
+    ptween::Engine engine;
+    struct Sprite {
+        float x = 0.0f;
+    };
+    auto sprite = std::make_shared<Sprite>();
+    bool completed = false;
+    const ptween::Handle h =
+        engine.tween(sprite->x).to(10.0f).owner(sprite).onComplete([&] { completed = true; }).start();
+    engine.update(0.5f);
+    CHECK(near(sprite->x, 5.0f));
+    CHECK(sprite.use_count() == 1); // only a weak_ptr is held
+    sprite.reset();                 // destroyed mid-tween
+    engine.update(0.5f);            // must not write to freed memory (ASan checks)
+    CHECK(!completed);
+    CHECK(!h.isActive());
+    CHECK(engine.empty());
+}
+
+TEST(owner_weak_ptr_and_null_owners) {
+    ptween::Engine engine;
+    auto obj = std::make_shared<int>(0);
+    std::weak_ptr<int> weak = obj;
+    float a = 0.0f, b = 0.0f, c = 0.0f;
+    engine.tween(a).to(1.0f).owner(weak).start();
+    engine.tween(b).to(1.0f).owner(std::shared_ptr<int>()).start(); // null: stops at once
+    engine.tween(c).to(1.0f).owner(std::weak_ptr<int>()).start();   // empty: stops at once
+    engine.update(0.5f);
+    CHECK(near(a, 0.5f));
+    CHECK(b == 0.0f && c == 0.0f);
+    obj.reset();
+    engine.update(0.5f);
+    CHECK(near(a, 0.5f));
+    CHECK(engine.empty());
+}
+
+TEST(owner_shared_ptr_and_lifetime_mix_on_groups) {
+    ptween::Engine engine;
+    auto panel = std::make_shared<std::vector<float>>(2, 0.0f);
+    ptween::Lifetime screen;
+    bool done = false;
+    engine.group()
+        .add(engine.tween((*panel)[0]).to(1.0f))
+        .add(engine.tween((*panel)[1]).to(1.0f))
+        .owner(panel)
+        .owner(screen)
+        .onComplete([&] { done = true; })
+        .start();
+    engine.update(0.5f);
+    screen.reset();
+    engine.update(0.5f);
+    CHECK(!done && near((*panel)[0], 0.5f));
+    CHECK(engine.empty());
+}
+
+TEST(track_shared_ptr_target_lost) {
+    ptween::Engine engine;
+    struct Enemy {
+        float x = 10.0f;
+    };
+    auto enemy = std::make_shared<Enemy>();
+    float x = 0.0f;
+    int lost = 0;
+    engine.tween(x).track(enemy->x, enemy).duration(1.0f).onTargetLost([&] { ++lost; }).start();
+    engine.update(0.5f);
+    CHECK(near(x, 5.0f));
+    enemy.reset(); // freed: must not be read again
+    engine.update(0.25f);
+    CHECK(lost == 1);
+    engine.update(0.25f);
+    CHECK(near(x, 10.0f)); // flew on to the last known position
 }
 
 } // namespace

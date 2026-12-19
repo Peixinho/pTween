@@ -273,6 +273,18 @@ struct Vec2 {
 
 `glm::vec2`/`vec3`/`vec4` work as they are.
 
+For types that need a different blend, specialize `ptween::Interpolate`. Rotations should slerp, for example, and a quaternion type does not even need the operators then:
+
+```cpp
+template <> struct ptween::Interpolate<Quat> {
+    static Quat lerp(const Quat& a, const Quat& b, float e) { return Quat::slerp(a, b, e); }
+};
+
+engine.tween(ship.rotation).to(facingTarget).duration(0.4f).ease(ptween::ease::outCubic).start();
+```
+
+`e` is the eased progress, so it can leave [0, 1] with back and elastic easings. `along()` paths do not use it: they need the operators.
+
 ### Easing
 
 `linear`, then `in`, `out` and `inOut` versions of `Quad`, `Cubic`, `Quart`, `Quint`, `Sine`, `Expo`, `Circ`, `Back`, `Elastic` and `Bounce`, for example `ptween::ease::outBack`. Every one returns exactly 0 at the start and exactly 1 at the end.
@@ -314,6 +326,16 @@ Details:
 - Copying or moving an object gives the copy a fresh `Lifetime`. That is what you want: the tweens were started on the original's members, so they stop with the original. When a `std::vector<Button>` grows and moves its elements, tweens on the old elements stop instead of writing to freed memory.
 - `lifetime.reset()` stops every tween bound so far, without destroying the object.
 - Without `Lifetime`, call `engine.stopTweensOf(member)` in the destructor.
+
+Objects already owned by a `std::shared_ptr`, as game engines often hold their entities, need no `Lifetime`. Pass the pointer itself:
+
+```cpp
+std::shared_ptr<Enemy> enemy = spawn();
+engine.tween(enemy->position).to(cover).owner(enemy).start();
+missile.track(enemy->position, enemy);   // the target, guarded the same way
+```
+
+Only a `weak_ptr` is kept, so the tween never keeps the object alive. `std::weak_ptr` works too. A null `shared_ptr` or an expired `weak_ptr` stops the tween at once.
 
 ### Rules
 

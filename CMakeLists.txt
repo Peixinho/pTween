@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.14)
 
-project(ptween VERSION 2.0.0 DESCRIPTION "A small, header-only tweening library" LANGUAGES CXX)
+project(ptween VERSION 2.1.0 DESCRIPTION "A small, header-only tweening library" LANGUAGES CXX)
 
 if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
   set(PTWEEN_IS_TOP_LEVEL ON)

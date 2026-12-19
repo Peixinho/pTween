@@ -37,11 +37,18 @@ template <class V, class = void> struct HasZ : std::false_type {};
 template <class V>
 struct HasZ<V, std::void_t<decltype(std::declval<const V&>().z)>> : std::true_type {};
 
+// a + b, a - b and a * float: what Path's maths needs.
+template <class V, class = void> struct HasArithmetic : std::false_type {};
+template <class V>
+struct HasArithmetic<V, std::void_t<decltype(V(std::declval<const V&>() + std::declval<const V&>())),
+                                    decltype(V(std::declval<const V&>() - std::declval<const V&>())),
+                                    decltype(V(std::declval<const V&>() * 1.0f))>> : std::true_type {};
+
 template <class V> inline constexpr bool alwaysFalse = false;
 
 // Whether Path<V> can be built: a floating-point number, or a vector type.
 template <class V>
-inline constexpr bool canPath = std::is_floating_point_v<V> || HasXY<V>::value;
+inline constexpr bool canPath = std::is_floating_point_v<V> || (HasXY<V>::value && HasArithmetic<V>::value);
 
 // Euclidean length of a vector (or absolute value of a number).
 template <class V> float norm(const V& v) {
