@@ -206,6 +206,15 @@ engine.tween<float>([&](const float& v) { sprite.setOpacity(v); })
       .from(0.0f).to(1.0f).start();
 ```
 
+Give a getter too and `from()` becomes optional: the getter is read once, when the tween starts (after its delay, or when the step before it in a chain ends). That suits engine objects whose properties sit behind accessors:
+
+```cpp
+engine.tween<Vec3>([&] { return node.position(); }, [&](const Vec3& p) { node.setPosition(p); })
+      .by(Vec3{0, 2, 0}).delay(0.5f).start();     // rise by 2 from wherever it is then
+```
+
+`by(delta)` ends at the start value plus `delta`, for any tween. It is the relative form of `to()`; whichever of the two is called last wins.
+
 ### Controlling tweens
 
 ```cpp

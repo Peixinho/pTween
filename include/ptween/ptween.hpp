@@ -31,7 +31,7 @@
 #include <vector>
 
 #define PTWEEN_VERSION_MAJOR 2
-#define PTWEEN_VERSION_MINOR 1
+#define PTWEEN_VERSION_MINOR 2
 #define PTWEEN_VERSION_PATCH 0
 
 namespace ptween {
@@ -613,6 +613,7 @@ private:
 template <class T> class TweenBuilder {
 public:
     using Setter = std::function<void(const T&)>;
+    using Getter = std::function<T()>;
     struct MotionResult {
         T value;
         float heading; // radians, for orient()
@@ -628,6 +629,15 @@ public:
     // End value. Defaults to the start value (the tween then only waits).
     TweenBuilder& to(const T& value) {
         to_ = value;
+        by_.reset();
+        return *this;
+    }
+    // End at the start value plus `delta`, instead of to(). The start value is
+    // read when the tween starts, so "move up by 2" works after any delay.
+    TweenBuilder& by(const T& delta) {
+        static_assert(std::is_arithmetic_v<T> || detail::HasArithmetic<T>::value, "by() needs T + T");
+        by_ = delta;
+        to_.reset();
         return *this;
     }
     // In seconds (or whatever unit you pass to update()). Default 1.
@@ -756,6 +766,10 @@ public:
     template <class U> TweenBuilder<U> then(std::function<void(const U&)> setter) const {
         return TweenBuilder<U>(registry_, withThis(), nullptr, std::move(setter));
     }
+    template <class U>
+    TweenBuilder<U> then(std::function<U()> getter, std::function<void(const U&)> setter) const {
+        return TweenBuilder<U>(registry_, withThis(), nullptr, std::move(setter), std::move(getter));
+    }
 
     // Schedules the whole chain. It begins on the next Engine::update().
     Handle start() const {
@@ -777,15 +791,17 @@ private:
     template <class> friend class TweenBuilder;
 
     TweenBuilder(std::weak_ptr<detail::Registry> registry, std::vector<detail::Step> before,
-                 T* target, Setter setter)
+                 T* target, Setter setter, Getter getter = {})
         : registry_(std::move(registry)), before_(std::move(before)), target_(target),
-          setter_(std::move(setter)) {}
+          setter_(std::move(setter)), getter_(std::move(getter)) {}
 
     struct Values {
         T* target;
         Setter setter;
+        Getter getter;
         std::optional<T> from;
         std::optional<T> to;
+        std::optional<T> by;
         std::optional<T> a;
         std::optional<T> b;
         Motion motion; // along() / track(): (start, eased progress) -> point and heading
@@ -799,7 +815,7 @@ private:
         detail::Step s = step_;
         s.target = target_;
         auto v = std::make_shared<Values>(
-            Values{target_, setter_, from_, to_, {}, {}, motionFactory_ ? motionFactory_() : Motion(),
+            Values{target_, setter_, getter_, from_, to_, by_, {}, {}, motionFactory_ ? motionFactory_() : Motion(),
                    angle_, degrees_, onTargetLost_});
         s.begin = [v] {
             if (v->a) return; // already captured (seek() replays steps)
@@ -807,12 +823,24 @@ private:
                 v->a = v->from;
             } else if (v->target) {
                 v->a = *v->target;
+            } else if (v->getter) {
+                v->a = v->getter();
             } else if constexpr (std::is_default_constructible_v<T>) {
                 v->a = T{}; // setter tween without from(): start from T{}
             } else {
                 assert(false && "ptween: a setter tween of this type needs from()");
             }
-            v->b = v->to ? v->to : v->a;
+            if (v->to) {
+                v->b = v->to;
+            } else if (v->by) {
+                if constexpr (detail::HasArithmetic<T>::value || std::is_arithmetic_v<T>) {
+                    v->b = static_cast<T>(*v->a + *v->by);
+                } else {
+                    v->b = v->a;
+                }
+            } else {
+                v->b = v->a;
+            }
         };
         s.apply = [v](float e) {
             if (!v->a) return;
@@ -837,8 +865,10 @@ private:
     std::vector<detail::Step> before_;
     T* target_ = nullptr;
     Setter setter_;
+    Getter getter_;
     std::optional<T> from_;
     std::optional<T> to_;
+    std::optional<T> by_;
     float* angle_ = nullptr;
     bool degrees_ = false;
     detail::Step step_;
@@ -971,6 +1001,14 @@ public:
     // Tween a value you apply yourself, e.g. to a setter or a property.
     template <class T> TweenBuilder<T> tween(std::function<void(const T&)> setter) {
         return TweenBuilder<T>(registry_, {}, nullptr, std::move(setter));
+    }
+
+    // Tween a property behind a getter and a setter, such as an engine
+    // object's position. Without from(), the getter is read when the tween
+    // starts (after its delay, or when the previous step of a chain ends).
+    template <class T>
+    TweenBuilder<T> tween(std::function<T()> getter, std::function<void(const T&)> setter) {
+        return TweenBuilder<T>(registry_, {}, nullptr, std::move(setter), std::move(getter));
     }
 
     // Run several tweens together under one handle.
