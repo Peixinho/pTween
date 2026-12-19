@@ -1524,6 +1524,65 @@ TEST(track_shared_ptr_target_lost) {
     CHECK(near(x, 10.0f)); // flew on to the last known position
 }
 
+TEST(getter_setter_reads_start_when_it_starts) {
+    ptween::Engine engine;
+    struct Object {
+        float x = 0.0f;
+        int reads = 0;
+        float get() {
+            ++reads;
+            return x;
+        }
+        void set(float v) { x = v; }
+    } obj;
+    auto get = [&] { return obj.get(); };
+    auto set = [&](const float& v) { obj.set(v); };
+    engine.tween<float>(get, set).to(10.0f).delay(1.0f).duration(1.0f).start();
+    obj.x = 4.0f; // moved by something else before the tween begins
+    engine.update(0.5f);
+    CHECK(obj.reads == 0);
+    engine.update(1.0f); // 0.5 s into the tween
+    CHECK(obj.reads == 1);
+    CHECK_NEAR(obj.x, 7.0f);
+    engine.update(1.0f);
+    CHECK_NEAR(obj.x, 10.0f);
+    CHECK(obj.reads == 1); // read once, not every frame
+}
+
+TEST(getter_setter_in_chains) {
+    ptween::Engine engine;
+    float x = 0.0f;
+    std::function<float()> get = [&] { return x; };
+    std::function<void(const float&)> set = [&](const float& v) { x = v; };
+    engine.tween(get, set).to(5.0f).then(get, set).by(-2.0f).start();
+    engine.update(1.0f);
+    CHECK_NEAR(x, 5.0f);
+    engine.update(0.5f);
+    CHECK_NEAR(x, 4.0f); // from 5 (where the first step ended) by -2
+    engine.update(0.5f);
+    CHECK_NEAR(x, 3.0f);
+}
+
+TEST(by_is_relative_to_the_start_value) {
+    ptween::Engine engine;
+    Vec2 p{1.0f, 1.0f};
+    engine.tween(p).by(Vec2{2.0f, -1.0f}).duration(1.0f).repeat(1).yoyo().start();
+    engine.update(1.0f);
+    CHECK_NEAR(p.x, 3.0f);
+    CHECK_NEAR(p.y, 0.0f);
+    engine.update(1.0f); // back again
+    CHECK_NEAR(p.x, 1.0f);
+    int n = 10;
+    engine.tween(n).by(5).delay(0.5f).start();
+    n = 20; // the start is read when it starts
+    engine.update(1.5f);
+    CHECK(n == 25);
+    float f = 0.0f;
+    engine.tween(f).to(9.0f).by(1.0f).start(); // the last of to()/by() wins
+    engine.update(1.0f);
+    CHECK_NEAR(f, 1.0f);
+}
+
 } // namespace
 
 int main() {
