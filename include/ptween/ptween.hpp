@@ -15,6 +15,7 @@
 #define PTWEEN_PTWEEN_HPP
 
 #include "ease.hpp"
+#include "path.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -607,6 +608,36 @@ public:
         step_.owned = true;
         return *this;
     }
+    // Move along a curved path instead of from() -> to(). The path is copied,
+    // so changing it later does not affect this tween. Easing still applies:
+    // it controls how fast the target travels along the path.
+    TweenBuilder& along(const Path<T>& path) {
+        if (path.empty()) return *this;
+        auto shared = std::make_shared<const Path<T>>(path);
+        pathSample_ = [shared](float e) { return shared->sample(e); };
+        if constexpr (detail::HasXY<T>::value) {
+            pathHeading_ = [shared](float e) {
+                const T d = shared->tangent(e);
+                return std::atan2(static_cast<float>(d.y), static_cast<float>(d.x));
+            };
+        }
+        return *this;
+    }
+    // With along(): write the direction of travel to `radians` every update,
+    // so a sprite can face where it is going. Measured like std::atan2(y, x).
+    TweenBuilder& orient(float& radians) {
+        static_assert(detail::HasXY<T>::value, "orient() needs a vector type with x and y members");
+        angle_ = &radians;
+        degrees_ = false;
+        return *this;
+    }
+    // Like orient(), in degrees (as raylib and SFML use).
+    TweenBuilder& orientDegrees(float& degrees) {
+        static_assert(detail::HasXY<T>::value, "orientDegrees() needs a vector type with x and y members");
+        angle_ = &degrees;
+        degrees_ = true;
+        return *this;
+    }
     TweenBuilder& onStart(Callback fn) {
         step_.onStart = std::move(fn);
         return *this;
@@ -653,15 +684,25 @@ private:
         std::optional<T> to;
         std::optional<T> a;
         std::optional<T> b;
+        std::function<T(float)> path;        // along(): eased progress -> point
+        std::function<float(float)> heading; // along(): eased progress -> radians
+        float* angle;
+        bool degrees;
     };
 
     std::vector<detail::Step> withThis() const {
         std::vector<detail::Step> steps = before_;
         detail::Step s = step_;
         s.target = target_;
-        auto v = std::make_shared<Values>(Values{target_, setter_, from_, to_, {}, {}});
+        auto v = std::make_shared<Values>(
+            Values{target_, setter_, from_, to_, {}, {}, pathSample_, pathHeading_, angle_, degrees_});
         s.begin = [v] {
             if (v->a) return; // already captured (seek() replays steps)
+            if (v->path) {
+                v->a = v->path(0.0f);
+                v->b = v->path(1.0f);
+                return;
+            }
             if (v->from) {
                 v->a = v->from;
             } else if (v->target) {
@@ -675,9 +716,13 @@ private:
         };
         s.apply = [v](float e) {
             if (!v->a) return;
-            const T value = detail::lerp(*v->a, *v->b, e);
+            const T value = v->path ? v->path(e) : detail::lerp(*v->a, *v->b, e);
             if (v->target) *v->target = value;
             if (v->setter) v->setter(value);
+            if (v->angle && v->heading) {
+                const float radians = v->heading(e);
+                *v->angle = v->degrees ? radians * (180.0f / ease::detail::pi) : radians;
+            }
         };
         steps.push_back(std::move(s));
         return steps;
@@ -689,6 +734,10 @@ private:
     Setter setter_;
     std::optional<T> from_;
     std::optional<T> to_;
+    std::function<T(float)> pathSample_;
+    std::function<float(float)> pathHeading_;
+    float* angle_ = nullptr;
+    bool degrees_ = false;
     detail::Step step_;
 };
 

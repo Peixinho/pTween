@@ -973,6 +973,202 @@ TEST(stop_tweens_of_in_a_destructor) {
     CHECK(engine.empty());
 }
 
+// --- Curved paths ---------------------------------------------------------------
+
+float dist(const Vec2& a, const Vec2& b) { return std::hypot(a.x - b.x, a.y - b.y); }
+
+TEST(path_line_and_length) {
+    Path<Vec2> path;
+    path.moveTo({0, 0}).lineTo({10, 0}).lineTo({10, 10});
+    CHECK(path.segments() == 2);
+    CHECK_NEAR(path.length(), 20.0f);
+    CHECK_NEAR(path.point(0.25f).x, 5.0f);
+    CHECK_NEAR(path.point(0.75f).y, 5.0f);
+    CHECK(path.point(1.0f).x == 10.0f && path.point(1.0f).y == 10.0f);
+    CHECK(path.point(-1.0f).x == 0.0f); // clamped
+}
+
+TEST(path_cubic_quarter_circle_length) {
+    const float k = 0.5522847f; // control distance for a circular arc
+    Path<Vec2> path({100, 0});
+    path.curveTo({100, 100 * k}, {100 * k, 100}, {0, 100});
+    const float quarter = 3.14159265f * 100.0f / 2.0f;
+    CHECK(std::fabs(path.length() - quarter) < quarter * 0.001f);
+    for (int i = 0; i <= 10; ++i) // stays on the circle
+        CHECK(std::fabs(dist(path.point(static_cast<float>(i) / 10.0f), {0, 0}) - 100.0f) < 0.1f);
+}
+
+TEST(path_moves_at_even_speed) {
+    // Control points bunched near the start: raw bezier u would crawl, then race.
+    Path<Vec2> path({0, 0});
+    path.curveTo({1, 0}, {2, 0}, {100, 50});
+    const int steps = 20;
+    const float expected = path.length() / steps;
+    Vec2 previous = path.point(0.0f);
+    for (int i = 1; i <= steps; ++i) {
+        const Vec2 q = path.point(static_cast<float>(i) / steps);
+        CHECK(std::fabs(dist(q, previous) - expected) < expected * 0.02f);
+        previous = q;
+    }
+}
+
+TEST(path_quad_and_close) {
+    Path<Vec2> path({0, 0});
+    path.quadTo({1, 2}, {2, 0});
+    CHECK_NEAR(path.point(0.5f).x, 1.0f); // symmetric, so the middle is the apex
+    CHECK_NEAR(path.point(0.5f).y, 1.0f);
+    path.close();
+    CHECK(path.segments() == 2);
+    CHECK(path.end().x == 0.0f && path.end().y == 0.0f);
+}
+
+TEST(path_through_waypoints) {
+    const std::vector<Vec2> waypoints = {{0, 0}, {50, 30}, {100, -20}, {160, 10}};
+    const Path<Vec2> path = Path<Vec2>::through(waypoints);
+    CHECK(path.segments() == 3);
+    const std::vector<Vec2> line = path.polyline(2000);
+    CHECK(line.size() == 2000);
+    for (const Vec2& w : waypoints) {
+        float best = 1e9f;
+        for (const Vec2& q : line) best = std::min(best, dist(q, w));
+        CHECK(best < 0.1f);
+    }
+    CHECK(Path<Vec2>::through({}).empty());
+    CHECK(Path<Vec2>::through({{3, 4}}).segments() == 0);
+}
+
+TEST(path_tangent) {
+    Path<Vec2> path({0, 0});
+    path.lineTo({0, 10});
+    CHECK_NEAR(path.tangent(0.5f).x, 0.0f);
+    CHECK_NEAR(path.tangent(0.5f).y, 1.0f);
+    Path<Vec2> pinned({0, 0}); // control points on the end points: derivative is 0 there
+    pinned.curveTo({0, 0}, {10, 0}, {10, 0});
+    CHECK_NEAR(pinned.tangent(0.0f).x, 1.0f);
+    CHECK_NEAR(pinned.tangent(1.0f).x, 1.0f);
+}
+
+TEST(tween_along_a_path) {
+    Engine engine;
+    Vec2 pos{-5, -5}; // ignored: along() starts at the path's start
+    Path<Vec2> path({0, 0});
+    path.lineTo({10, 0}).lineTo({10, 10});
+    path.moveTo({0, 0}).lineTo({10, 0}).lineTo({10, 10}); // rebuilding a path works too
+    engine.tween(pos).along(path).duration(2.0f).start();
+    engine.update(0.0f);
+    CHECK(pos.x == 0.0f && pos.y == 0.0f);
+    engine.update(1.5f);
+    CHECK_NEAR(pos.x, 10.0f);
+    CHECK_NEAR(pos.y, 5.0f);
+    engine.update(1.0f);
+    CHECK(pos.x == 10.0f && pos.y == 10.0f);
+}
+
+TEST(path_is_copied_into_the_tween) {
+    Engine engine;
+    Vec2 pos;
+    Path<Vec2> path({0, 0});
+    path.lineTo({10, 0});
+    engine.tween(pos).along(path).start();
+    path.moveTo({0, 0}).lineTo({0, 99});
+    engine.update(0.5f);
+    CHECK_NEAR(pos.x, 5.0f);
+    CHECK_NEAR(pos.y, 0.0f);
+}
+
+TEST(orient_faces_the_direction_of_travel) {
+    Engine engine;
+    Vec2 pos;
+    float radians = -1, degrees = -1;
+    Path<Vec2> path({0, 0});
+    path.lineTo({10, 0}).lineTo({10, 10});
+    engine.tween(pos).along(path).orient(radians).start();
+    engine.tween(pos).along(path).orientDegrees(degrees).start();
+    engine.update(0.25f);
+    CHECK_NEAR(radians, 0.0f);
+    CHECK_NEAR(degrees, 0.0f);
+    engine.update(0.5f);
+    CHECK_NEAR(radians, 3.14159265f / 2.0f);
+    CHECK_NEAR(degrees, 90.0f);
+}
+
+TEST(overshooting_ease_continues_past_the_ends) {
+    Engine engine;
+    Vec2 pos;
+    Path<Vec2> path({0, 0});
+    path.lineTo({10, 0});
+    engine.tween(pos).along(path).ease(ease::inBack).start();
+    engine.update(0.2f);
+    CHECK(pos.x < 0.0f); // backs up along the start direction
+    CHECK_NEAR(pos.y, 0.0f);
+    float peak = 0.0f;
+    Vec2 after;
+    engine.tween(after).along(path).ease(ease::outBack).onUpdate([&] { peak = std::max(peak, after.x); }).start();
+    for (int i = 0; i < 20; ++i) engine.update(0.05f);
+    CHECK(peak > 10.0f);
+    CHECK(after.x == 10.0f);
+}
+
+TEST(paths_in_chains_groups_and_seek) {
+    Engine engine;
+    Vec2 a, b;
+    Path<Vec2> right({0, 0}), up({0, 0});
+    right.lineTo({10, 0});
+    up.lineTo({0, 10});
+    auto h = engine.group()
+                 .add(engine.tween(a).along(right).then(a).along(up))
+                 .add(engine.tween(b).along(up))
+                 .start();
+    engine.update(0.75f);
+    CHECK_NEAR(a.x, 7.5f);
+    CHECK_NEAR(b.y, 7.5f);
+    h.seek(0.5f);
+    CHECK_NEAR(a.x, 5.0f);
+    CHECK_NEAR(b.y, 5.0f);
+    engine.update(1.0f); // a is now halfway up its second path
+    CHECK(a.x == 0.0f);
+    CHECK_NEAR(a.y, 5.0f);
+    CHECK(b.y == 10.0f);
+}
+
+TEST(along_an_empty_or_single_point_path) {
+    Engine engine;
+    Vec2 pos{1, 1}, still{1, 1};
+    engine.tween(pos).along(Path<Vec2>()).to(Vec2{3, 3}).start(); // empty path: normal tween
+    float angle = 7;
+    engine.tween(still).along(Path<Vec2>({5, 5})).orient(angle).start();
+    engine.update(0.5f);
+    CHECK_NEAR(pos.x, 2.0f);
+    CHECK(still.x == 5.0f && still.y == 5.0f);
+    CHECK(std::isfinite(angle));
+}
+
+TEST(one_dimensional_path) {
+    Engine engine;
+    float x = 0;
+    Path<float> path(0.0f);
+    path.lineTo(10.0f).lineTo(0.0f);
+    engine.tween(x).along(path).start();
+    engine.update(0.75f);
+    CHECK_NEAR(x, 5.0f);
+}
+
+struct Color {
+    float r = 0, g = 0, b = 0;
+    Color operator+(const Color& o) const { return {r + o.r, g + o.g, b + o.b}; }
+    Color operator-(const Color& o) const { return {r - o.r, g - o.g, b - o.b}; }
+    Color operator*(float s) const { return {r * s, g * s, b * s}; }
+};
+
+TEST(types_without_x_and_y_still_tween) {
+    Engine engine;
+    Color c;
+    engine.tween(c).to(Color{1, 0.5f, 0}).start();
+    engine.update(0.5f);
+    CHECK_NEAR(c.r, 0.5f);
+    CHECK_NEAR(c.g, 0.25f);
+}
+
 } // namespace
 
 int main() {

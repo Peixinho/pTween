@@ -21,6 +21,7 @@ engine.update(deltaSeconds);
 - **Built for UI:** `overwrite()` stops older tweens of the same value, so fast hover in/out never fights. Groups run tweens in parallel, with stagger for lists.
 - **Safe with widgets that die mid-animation:** bind tweens to a `Lifetime` member and they stop when the widget is destroyed.
 - **Built for games:** time scale per engine and per tween for slow motion and pausing, plus `finish()` and `seek()` to skip or scrub.
+- **Curved motion paths:** move along bezier curves or through waypoints at an even speed, optionally turning to face the direction of travel.
 - **Chains, delays, repeats and yoyo**, with leftover frame time carried over, so a long frame lands exactly where it should.
 
 ## Using it
@@ -36,7 +37,7 @@ After `cmake --install`, `find_package(ptween 2 REQUIRED)` works too.
 
 ### Without CMake
 
-Add `include/` to your include path. Both headers together are about 1,000 lines.
+Add `include/` to your include path. The three headers together are about 1,300 lines.
 
 ## Guide
 
@@ -75,6 +76,48 @@ engine.tween(alpha).to(1.0f).duration(0.5f)
 ```
 
 Each step in a chain can have its own easing, delay, repeat and callbacks.
+
+### Curved paths
+
+`ptween::Path` builds a curve from segments, like SVG or a drawing tool. `along()` moves a tween's target along it:
+
+```cpp
+ptween::Path<Vec2> arc(coin.pos);                       // start where the coin is
+arc.curveTo({coin.pos.x, coin.pos.y - 120}, {hud.x, hud.y - 60}, hud);
+
+engine.tween(coin.pos).along(arc).duration(0.6f)
+      .ease(ptween::ease::inOutCubic)
+      .orientDegrees(coin.rotation)                     // face the direction of travel
+      .onComplete([&] { score += 10; })
+      .start();
+```
+
+Segments:
+
+```cpp
+ptween::Path<Vec2> path;
+path.moveTo(a)                  // start point
+    .lineTo(b)                  // straight line
+    .quadTo(control, c)         // quadratic bezier
+    .curveTo(c1, c2, d)         // cubic bezier
+    .close();                   // straight line back to the start
+```
+
+Or a smooth curve through waypoints, for enemy routes or camera rails:
+
+```cpp
+auto route = ptween::Path<Vec2>::through({{0, 0}, {120, 80}, {240, -40}, {400, 0}});
+engine.tween(enemy.pos).along(route).duration(4.0f).orient(enemy.angle).repeat(ptween::infinite).yoyo().start();
+```
+
+How it behaves:
+- **Even speed.** A raw bezier speeds up and slows down depending on where its control points are. pTween measures the curve, so with linear easing the target covers equal distances in equal time, and the easing you pick is the only thing that changes the speed.
+- **Overshoot keeps going.** With `outBack` or `outElastic`, the target carries on a little past the end along the curve's direction, then settles.
+- **Facing.** `orient(radians)` or `orientDegrees(degrees)` writes the direction of travel every update, measured like `std::atan2(y, x)`.
+- **Copied.** `along()` copies the path, so you can change or reuse yours straight away.
+- `path.point(t)`, `path.tangent(t)`, `path.length()` and `path.polyline(count)` sample the curve, for example to draw it or to place things along it.
+
+A `Path` works with any vector type that has `x` and `y` members (and `z`, for 3D) plus `+`, `-` and `* float`. That covers glm, raylib (with `raymath.h`) and SFML vectors. `Path<float>` gives a 1D path.
 
 ### Groups
 
@@ -258,6 +301,7 @@ Version 2 is a rewrite with a new API.
 | `pTween::Destroy(tween)` | `handle.stop()` |
 | `pTweenDeleteAllTweens()` | `engine.clear()` |
 | (none) | `engine.group()` for parallel tweens |
+| (none) | `.along(path)` for curved motion |
 | `pTweenPauseAllTweens()` / `pTweenResumeAllTweens()` | `engine.pauseAll()` / `engine.resumeAll()` |
 
 The library no longer depends on FastDelegate or Signal, so it is now MIT-licensed throughout. The easing equations are Robert Penner's, under the BSD licence included in `LICENSE`.
