@@ -1,40 +1,58 @@
-cmake_minimum_required(VERSION 3.1)
+cmake_minimum_required(VERSION 3.14)
 
-project(pTween)
+project(ptween VERSION 2.0.0 DESCRIPTION "A small, header-only tweening library" LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 11)
-
-
-# Check Build Type
-if (CMAKE_BUILD_TYPE STREQUAL "Debug")
-	add_definitions(-D_DEBUG)
-endif ()
-
-
-# Lib Type
-option(STATIC_LIB "Build Static Lib" OFF)
-if (STATIC_LIB)
-	SET(LIB_TYPE STATIC)
+if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+  set(PTWEEN_IS_TOP_LEVEL ON)
 else()
-	SET(LIB_TYPE SHARED)
+  set(PTWEEN_IS_TOP_LEVEL OFF)
 endif()
 
+option(PTWEEN_BUILD_TESTS "Build the pTween tests" ${PTWEEN_IS_TOP_LEVEL})
+option(PTWEEN_BUILD_EXAMPLES "Build the pTween examples" ${PTWEEN_IS_TOP_LEVEL})
+option(PTWEEN_INSTALL "Generate the pTween install target" ${PTWEEN_IS_TOP_LEVEL})
 
-# Engine Sources
-set(SOURCE
-	${SOURCE}
-	${CMAKE_CURRENT_SOURCE_DIR}/src/pTween/core/pTweenEngine.cpp
-	${CMAKE_CURRENT_SOURCE_DIR}/src/pTween/core/pTweenObject.cpp
-)
+include(GNUInstallDirs)
 
+add_library(ptween INTERFACE)
+add_library(ptween::ptween ALIAS ptween)
+target_include_directories(ptween INTERFACE
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_compile_features(ptween INTERFACE cxx_std_17)
 
-# Headers
-set(HEADERS
-	${HEADERS}
-	${CMAKE_CURRENT_SOURCE_DIR}/include
-)
+if(PTWEEN_BUILD_TESTS)
+  enable_testing()
+  add_executable(ptween_tests tests/tests.cpp)
+  target_link_libraries(ptween_tests PRIVATE ptween::ptween)
+  if(MSVC)
+    target_compile_options(ptween_tests PRIVATE /W4 /permissive-)
+  else()
+    target_compile_options(ptween_tests PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror)
+  endif()
+  add_test(NAME ptween_tests COMMAND ptween_tests)
+endif()
 
-include_directories(${HEADERS})
+if(PTWEEN_BUILD_EXAMPLES)
+  add_executable(ptween_example examples/basic.cpp)
+  target_link_libraries(ptween_example PRIVATE ptween::ptween)
+endif()
 
-# Build Library
-add_library(pTween ${LIB_TYPE} ${SOURCE})
+if(PTWEEN_INSTALL)
+  include(CMakePackageConfigHelpers)
+  install(TARGETS ptween EXPORT ptweenTargets)
+  install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  install(EXPORT ptweenTargets
+    NAMESPACE ptween::
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/ptween/cmake)
+  configure_package_config_file(cmake/ptweenConfig.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/ptweenConfig.cmake
+    INSTALL_DESTINATION ${CMAKE_INSTALL_DATADIR}/ptween/cmake)
+  write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/ptweenConfigVersion.cmake
+    COMPATIBILITY SameMajorVersion
+    ARCH_INDEPENDENT)
+  install(FILES
+    ${CMAKE_CURRENT_BINARY_DIR}/ptweenConfig.cmake
+    ${CMAKE_CURRENT_BINARY_DIR}/ptweenConfigVersion.cmake
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/ptween/cmake)
+endif()
