@@ -705,6 +705,705 @@ TEST(infinite_and_huge_frame_times_are_safe) {
     CHECK(engine.size() == 1);
 }
 
+// --- Groups ------------------------------------------------------------------
+
+TEST(group_runs_members_in_parallel) {
+    Engine engine;
+    float x = 0, y = 0;
+    int done = 0;
+    auto h = engine.group()
+                 .add(engine.tween(x).to(10.0f).duration(1.0f))
+                 .add(engine.tween(y).to(10.0f).duration(2.0f))
+                 .onComplete([&] { ++done; })
+                 .start();
+    CHECK(engine.size() == 2);
+    engine.update(0.5f);
+    CHECK_NEAR(x, 5.0f);
+    CHECK_NEAR(y, 2.5f);
+    engine.update(1.0f);
+    CHECK(x == 10.0f);
+    CHECK(h.isActive()); // y still running
+    CHECK(done == 0);
+    engine.update(1.0f);
+    CHECK(y == 10.0f);
+    CHECK(done == 1);
+    CHECK(!h.isActive());
+    engine.update(1.0f);
+    CHECK(done == 1);
+}
+
+TEST(group_handle_controls_every_member) {
+    Engine engine;
+    float x = 0, y = 0;
+    auto h = engine.group().add(engine.tween(x).to(1.0f)).add(engine.tween(y).to(1.0f)).start();
+    engine.update(0.25f);
+    h.pause();
+    CHECK(h.isPaused());
+    engine.update(1.0f);
+    CHECK_NEAR(x, 0.25f);
+    CHECK_NEAR(y, 0.25f);
+    h.resume();
+    h.setTimeScale(2.0f);
+    CHECK(h.timeScale() == 2.0f);
+    engine.update(0.125f);
+    CHECK_NEAR(x, 0.5f);
+    CHECK_NEAR(y, 0.5f);
+    h.seek(0.1f);
+    CHECK_NEAR(x, 0.1f);
+    CHECK_NEAR(y, 0.1f);
+}
+
+TEST(group_stagger) {
+    Engine engine;
+    float items[3] = {0, 0, 0};
+    auto g = engine.group().stagger(0.1f);
+    for (float& item : items) g.add(engine.tween(item).to(1.0f).duration(1.0f));
+    g.start();
+    engine.update(0.5f);
+    CHECK_NEAR(items[0], 0.5f);
+    CHECK_NEAR(items[1], 0.4f);
+    CHECK_NEAR(items[2], 0.3f);
+}
+
+TEST(group_stop_and_clear_skip_on_complete) {
+    Engine engine;
+    float x = 0, y = 0;
+    int done = 0;
+    auto h = engine.group().add(engine.tween(x).to(1.0f)).add(engine.tween(y).to(1.0f))
+                 .onComplete([&] { ++done; }).start();
+    engine.update(0.5f);
+    h.stop();
+    CHECK(!h.isActive());
+    CHECK(engine.empty());
+    engine.group().add(engine.tween(x).to(1.0f)).onComplete([&] { ++done; }).start();
+    engine.clear();
+    engine.update(2.0f);
+    CHECK(done == 0);
+}
+
+TEST(group_finish_fires_on_complete) {
+    Engine engine;
+    float x = 0, y = 0;
+    std::string log;
+    auto h = engine.group()
+                 .add(engine.tween(x).to(1.0f).onComplete([&] { log += "x"; }))
+                 .add(engine.tween(y).to(1.0f).delay(5.0f).onComplete([&] { log += "y"; }))
+                 .onComplete([&] { log += "G"; })
+                 .start();
+    h.finish();
+    CHECK(x == 1.0f && y == 1.0f);
+    CHECK(log == "xyG");
+    CHECK(engine.empty());
+}
+
+TEST(group_seek_past_end_is_silent) {
+    Engine engine;
+    float x = 0;
+    int done = 0;
+    auto h = engine.group().add(engine.tween(x).to(1.0f)).onComplete([&] { ++done; }).start();
+    h.seek(10.0f);
+    CHECK(x == 1.0f);
+    CHECK(done == 0);
+    CHECK(!h.isActive());
+}
+
+TEST(group_member_overwritten_still_completes) {
+    Engine engine;
+    float x = 0, y = 0;
+    int done = 0;
+    engine.group().add(engine.tween(x).to(1.0f)).add(engine.tween(y).to(1.0f).duration(2.0f))
+        .onComplete([&] { ++done; }).start();
+    engine.update(0.5f);
+    engine.tween(y).to(-1.0f).overwrite().start(); // takes y away from the group
+    engine.update(1.0f);
+    CHECK(done == 1);
+}
+
+TEST(empty_group_completes_immediately) {
+    Engine engine;
+    int done = 0;
+    auto h = engine.group().onComplete([&] { ++done; }).start();
+    CHECK(done == 1);
+    CHECK(!h.isActive());
+}
+
+TEST(group_of_chains_and_reused_builders) {
+    Engine engine;
+    float a = 0, b = 0, c = 0;
+    auto fadeIn = engine.tween(a).to(1.0f);
+    engine.group().add(fadeIn.then(b).to(1.0f)).add(engine.tween(c).to(1.0f).duration(2.0f)).start();
+    engine.update(1.5f);
+    CHECK(a == 1.0f);
+    CHECK_NEAR(b, 0.5f);
+    CHECK_NEAR(c, 0.75f);
+    fadeIn.start(); // the builder is still usable on its own
+    CHECK(engine.size() == 3);
+}
+
+TEST(group_on_complete_can_start_another_group) {
+    Engine engine;
+    float x = 0, y = 0;
+    engine.group().add(engine.tween(x).to(1.0f)).onComplete([&] {
+        engine.group().add(engine.tween(y).to(1.0f)).start();
+    }).start();
+    engine.update(1.0f);
+    CHECK(x == 1.0f);
+    engine.update(0.5f);
+    CHECK_NEAR(y, 0.5f);
+}
+
+// --- Lifetime: tweens that stop when their owner is destroyed -----------------
+
+struct Widget {
+    float scale = 1.0f;
+    float alpha = 0.0f;
+    Lifetime lifetime;
+};
+
+TEST(destroyed_owner_stops_its_tweens) {
+    Engine engine;
+    int callbacks = 0;
+    auto* w = new Widget;
+    auto h = engine.tween(w->scale).to(2.0f).owner(w->lifetime)
+                 .onUpdate([&] { ++callbacks; }).onComplete([&] { ++callbacks; }).start();
+    engine.update(0.5f);
+    CHECK(callbacks == 1);
+    delete w; // AddressSanitizer would catch any later write to w->scale
+    CHECK(!h.isActive());
+    CHECK(engine.empty());
+    engine.update(0.5f);
+    engine.update(1.0f);
+    CHECK(callbacks == 1);
+}
+
+TEST(owner_destroyed_inside_its_own_callback) {
+    Engine engine;
+    auto* w = new Widget;
+    int completes = 0;
+    engine.tween(w->alpha).to(1.0f).owner(w->lifetime)
+        .onUpdate([&] { delete w; w = nullptr; })
+        .onComplete([&] { ++completes; })
+        .then(completes).to(5) // never reached: the owner is gone
+        .start();
+    engine.update(2.0f);
+    engine.update(2.0f);
+    CHECK(w == nullptr);
+    CHECK(completes == 0);
+    CHECK(engine.empty());
+}
+
+TEST(owner_on_one_step_stops_the_whole_chain) {
+    Engine engine;
+    float other = 0;
+    auto* w = new Widget;
+    engine.tween(other).to(1.0f).then(w->scale).to(3.0f).owner(w->lifetime).start();
+    engine.update(0.5f);
+    delete w;
+    engine.update(2.0f);
+    CHECK_NEAR(other, 0.5f);
+    CHECK(engine.empty());
+}
+
+TEST(lifetime_reset_stops_bound_tweens) {
+    Engine engine;
+    Widget w;
+    engine.tween(w.scale).to(2.0f).owner(w.lifetime).start();
+    engine.tween(w.alpha).to(1.0f).start(); // not bound
+    w.lifetime.reset();
+    engine.update(0.5f);
+    CHECK(w.scale == 1.0f);
+    CHECK_NEAR(w.alpha, 0.5f);
+    engine.tween(w.scale).to(2.0f).owner(w.lifetime).start(); // the new lifetime works
+    engine.update(0.5f);
+    CHECK_NEAR(w.scale, 1.5f);
+}
+
+TEST(copies_get_their_own_lifetime) {
+    Engine engine;
+    auto* original = new Widget;
+    engine.tween(original->scale).to(2.0f).owner(original->lifetime).start();
+    Widget copy = *original;
+    engine.tween(copy.scale).to(3.0f).owner(copy.lifetime).start();
+    delete original;
+    engine.update(0.5f);
+    CHECK(engine.size() == 1);
+    CHECK_NEAR(copy.scale, 1.0f + 0.5f * (3.0f - 1.0f));
+}
+
+TEST(vector_reallocation_stops_tweens_on_old_elements) {
+    Engine engine;
+    std::vector<Widget> widgets(1);
+    engine.tween(widgets[0].scale).to(2.0f).owner(widgets[0].lifetime).start();
+    widgets.reserve(widgets.capacity() * 4 + 8); // moves the element, frees the old one
+    engine.update(0.5f);                        // must not write to the freed element
+    CHECK(engine.empty());
+    CHECK(widgets[0].scale == 1.0f);
+}
+
+TEST(group_owner) {
+    Engine engine;
+    auto* w = new Widget;
+    int done = 0;
+    engine.group()
+        .add(engine.tween(w->scale).to(2.0f))
+        .add(engine.tween(w->alpha).to(1.0f))
+        .owner(w->lifetime)
+        .onComplete([&] { ++done; })
+        .start();
+    engine.update(0.5f);
+    delete w;
+    engine.update(1.0f);
+    CHECK(engine.empty());
+    CHECK(done == 0);
+}
+
+TEST(stop_tweens_of_in_a_destructor) {
+    struct Panel {
+        Engine& engine;
+        float y = 0;
+        explicit Panel(Engine& e) : engine(e) {}
+        ~Panel() { engine.stopTweensOf(y); }
+    };
+    Engine engine;
+    auto* p = new Panel(engine);
+    engine.tween(p->y).to(100.0f).start();
+    engine.update(0.5f);
+    delete p;
+    engine.update(0.5f);
+    CHECK(engine.empty());
+}
+
+// --- Curved paths ---------------------------------------------------------------
+
+float dist(const Vec2& a, const Vec2& b) { return std::hypot(a.x - b.x, a.y - b.y); }
+
+TEST(path_line_and_length) {
+    Path<Vec2> path;
+    path.moveTo({0, 0}).lineTo({10, 0}).lineTo({10, 10});
+    CHECK(path.segments() == 2);
+    CHECK_NEAR(path.length(), 20.0f);
+    CHECK_NEAR(path.point(0.25f).x, 5.0f);
+    CHECK_NEAR(path.point(0.75f).y, 5.0f);
+    CHECK(path.point(1.0f).x == 10.0f && path.point(1.0f).y == 10.0f);
+    CHECK(path.point(-1.0f).x == 0.0f); // clamped
+}
+
+TEST(path_cubic_quarter_circle_length) {
+    const float k = 0.5522847f; // control distance for a circular arc
+    Path<Vec2> path({100, 0});
+    path.curveTo({100, 100 * k}, {100 * k, 100}, {0, 100});
+    const float quarter = 3.14159265f * 100.0f / 2.0f;
+    CHECK(std::fabs(path.length() - quarter) < quarter * 0.001f);
+    for (int i = 0; i <= 10; ++i) // stays on the circle
+        CHECK(std::fabs(dist(path.point(static_cast<float>(i) / 10.0f), {0, 0}) - 100.0f) < 0.1f);
+}
+
+TEST(path_moves_at_even_speed) {
+    // Control points bunched near the start: raw bezier u would crawl, then race.
+    Path<Vec2> path({0, 0});
+    path.curveTo({1, 0}, {2, 0}, {100, 50});
+    const int steps = 20;
+    const float expected = path.length() / steps;
+    Vec2 previous = path.point(0.0f);
+    for (int i = 1; i <= steps; ++i) {
+        const Vec2 q = path.point(static_cast<float>(i) / steps);
+        CHECK(std::fabs(dist(q, previous) - expected) < expected * 0.02f);
+        previous = q;
+    }
+}
+
+TEST(path_quad_and_close) {
+    Path<Vec2> path({0, 0});
+    path.quadTo({1, 2}, {2, 0});
+    CHECK_NEAR(path.point(0.5f).x, 1.0f); // symmetric, so the middle is the apex
+    CHECK_NEAR(path.point(0.5f).y, 1.0f);
+    path.close();
+    CHECK(path.segments() == 2);
+    CHECK(path.end().x == 0.0f && path.end().y == 0.0f);
+}
+
+TEST(path_through_waypoints) {
+    const std::vector<Vec2> waypoints = {{0, 0}, {50, 30}, {100, -20}, {160, 10}};
+    const Path<Vec2> path = Path<Vec2>::through(waypoints);
+    CHECK(path.segments() == 3);
+    const std::vector<Vec2> line = path.polyline(2000);
+    CHECK(line.size() == 2000);
+    for (const Vec2& w : waypoints) {
+        float best = 1e9f;
+        for (const Vec2& q : line) best = std::min(best, dist(q, w));
+        CHECK(best < 0.1f);
+    }
+    CHECK(Path<Vec2>::through({}).empty());
+    CHECK(Path<Vec2>::through({{3, 4}}).segments() == 0);
+}
+
+TEST(path_tangent) {
+    Path<Vec2> path({0, 0});
+    path.lineTo({0, 10});
+    CHECK_NEAR(path.tangent(0.5f).x, 0.0f);
+    CHECK_NEAR(path.tangent(0.5f).y, 1.0f);
+    Path<Vec2> pinned({0, 0}); // control points on the end points: derivative is 0 there
+    pinned.curveTo({0, 0}, {10, 0}, {10, 0});
+    CHECK_NEAR(pinned.tangent(0.0f).x, 1.0f);
+    CHECK_NEAR(pinned.tangent(1.0f).x, 1.0f);
+}
+
+TEST(tween_along_a_path) {
+    Engine engine;
+    Vec2 pos{-5, -5}; // ignored: along() starts at the path's start
+    Path<Vec2> path({0, 0});
+    path.lineTo({10, 0}).lineTo({10, 10});
+    path.moveTo({0, 0}).lineTo({10, 0}).lineTo({10, 10}); // rebuilding a path works too
+    engine.tween(pos).along(path).duration(2.0f).start();
+    engine.update(0.0f);
+    CHECK(pos.x == 0.0f && pos.y == 0.0f);
+    engine.update(1.5f);
+    CHECK_NEAR(pos.x, 10.0f);
+    CHECK_NEAR(pos.y, 5.0f);
+    engine.update(1.0f);
+    CHECK(pos.x == 10.0f && pos.y == 10.0f);
+}
+
+TEST(path_is_copied_into_the_tween) {
+    Engine engine;
+    Vec2 pos;
+    Path<Vec2> path({0, 0});
+    path.lineTo({10, 0});
+    engine.tween(pos).along(path).start();
+    path.moveTo({0, 0}).lineTo({0, 99});
+    engine.update(0.5f);
+    CHECK_NEAR(pos.x, 5.0f);
+    CHECK_NEAR(pos.y, 0.0f);
+}
+
+TEST(orient_faces_the_direction_of_travel) {
+    Engine engine;
+    Vec2 pos;
+    float radians = -1, degrees = -1;
+    Path<Vec2> path({0, 0});
+    path.lineTo({10, 0}).lineTo({10, 10});
+    engine.tween(pos).along(path).orient(radians).start();
+    engine.tween(pos).along(path).orientDegrees(degrees).start();
+    engine.update(0.25f);
+    CHECK_NEAR(radians, 0.0f);
+    CHECK_NEAR(degrees, 0.0f);
+    engine.update(0.5f);
+    CHECK_NEAR(radians, 3.14159265f / 2.0f);
+    CHECK_NEAR(degrees, 90.0f);
+}
+
+TEST(overshooting_ease_continues_past_the_ends) {
+    Engine engine;
+    Vec2 pos;
+    Path<Vec2> path({0, 0});
+    path.lineTo({10, 0});
+    engine.tween(pos).along(path).ease(ease::inBack).start();
+    engine.update(0.2f);
+    CHECK(pos.x < 0.0f); // backs up along the start direction
+    CHECK_NEAR(pos.y, 0.0f);
+    float peak = 0.0f;
+    Vec2 after;
+    engine.tween(after).along(path).ease(ease::outBack).onUpdate([&] { peak = std::max(peak, after.x); }).start();
+    for (int i = 0; i < 20; ++i) engine.update(0.05f);
+    CHECK(peak > 10.0f);
+    CHECK(after.x == 10.0f);
+}
+
+TEST(paths_in_chains_groups_and_seek) {
+    Engine engine;
+    Vec2 a, b;
+    Path<Vec2> right({0, 0}), up({0, 0});
+    right.lineTo({10, 0});
+    up.lineTo({0, 10});
+    auto h = engine.group()
+                 .add(engine.tween(a).along(right).then(a).along(up))
+                 .add(engine.tween(b).along(up))
+                 .start();
+    engine.update(0.75f);
+    CHECK_NEAR(a.x, 7.5f);
+    CHECK_NEAR(b.y, 7.5f);
+    h.seek(0.5f);
+    CHECK_NEAR(a.x, 5.0f);
+    CHECK_NEAR(b.y, 5.0f);
+    engine.update(1.0f); // a is now halfway up its second path
+    CHECK(a.x == 0.0f);
+    CHECK_NEAR(a.y, 5.0f);
+    CHECK(b.y == 10.0f);
+}
+
+TEST(along_an_empty_or_single_point_path) {
+    Engine engine;
+    Vec2 pos{1, 1}, still{1, 1};
+    engine.tween(pos).along(Path<Vec2>()).to(Vec2{3, 3}).start(); // empty path: normal tween
+    float angle = 7;
+    engine.tween(still).along(Path<Vec2>({5, 5})).orient(angle).start();
+    engine.update(0.5f);
+    CHECK_NEAR(pos.x, 2.0f);
+    CHECK(still.x == 5.0f && still.y == 5.0f);
+    CHECK(std::isfinite(angle));
+}
+
+TEST(one_dimensional_path) {
+    Engine engine;
+    float x = 0;
+    Path<float> path(0.0f);
+    path.lineTo(10.0f).lineTo(0.0f);
+    engine.tween(x).along(path).start();
+    engine.update(0.75f);
+    CHECK_NEAR(x, 5.0f);
+}
+
+struct Color {
+    float r = 0, g = 0, b = 0;
+    Color operator+(const Color& o) const { return {r + o.r, g + o.g, b + o.b}; }
+    Color operator-(const Color& o) const { return {r - o.r, g - o.g, b - o.b}; }
+    Color operator*(float s) const { return {r * s, g * s, b * s}; }
+};
+
+TEST(types_without_x_and_y_still_tween) {
+    Engine engine;
+    Color c;
+    engine.tween(c).to(Color{1, 0.5f, 0}).start();
+    engine.update(0.5f);
+    CHECK_NEAR(c.r, 0.5f);
+    CHECK_NEAR(c.g, 0.25f);
+}
+
+// --- Multiple owners ---------------------------------------------------------------
+
+struct Ship {
+    Vec2 pos;
+    float angle = 0.0f;
+    Lifetime lifetime;
+};
+
+TEST(tween_stops_when_any_owner_goes) {
+    for (int which = 0; which < 2; ++which) {
+        Engine engine;
+        auto* missile = new Ship;
+        auto* launcher = new Ship;
+        engine.tween(missile->pos).to(Vec2{10, 0}).owner(missile->lifetime).owner(launcher->lifetime).start();
+        engine.update(0.5f);
+        if (which == 0) {
+            delete missile;
+            missile = nullptr;
+        } else {
+            delete launcher;
+            launcher = nullptr;
+        }
+        engine.update(0.5f); // ASan: must not touch a freed Ship
+        CHECK(engine.empty());
+        delete missile;
+        delete launcher;
+    }
+}
+
+TEST(group_with_several_owners) {
+    Engine engine;
+    auto* a = new Ship;
+    auto* b = new Ship;
+    engine.group().add(engine.tween(a->angle).to(1.0f)).owner(a->lifetime).owner(b->lifetime).start();
+    delete b;
+    engine.update(0.5f);
+    CHECK(a->angle == 0.0f);
+    CHECK(engine.empty());
+    delete a;
+}
+
+// --- Tracking a moving target ------------------------------------------------
+
+TEST(track_hits_a_moving_target) {
+    Engine engine;
+    Vec2 missile{0, 0}, enemy{100, 0};
+    engine.tween(missile).track(enemy).duration(1.0f).start();
+    // Game logic moves the enemy before the engine updates, as in a real frame.
+    enemy = {100, 50};
+    engine.update(0.5f);
+    CHECK_NEAR(missile.x, 50.0f); // halfway to where the enemy is now
+    CHECK_NEAR(missile.y, 25.0f);
+    enemy = {100, 100};
+    engine.update(0.5f);
+    CHECK(missile.x == enemy.x && missile.y == enemy.y);
+}
+
+TEST(track_along_a_curve_keeps_the_approach_angle) {
+    Engine engine;
+    Ship missile;
+    Vec2 enemy{100, 0};
+    Path<Vec2> path({0, 0});
+    path.curveTo({0, -100}, {100, -100}, {100, 0}); // fires up, comes down onto the target
+    const Vec2 approach = path.tangent(1.0f);
+    engine.tween(missile.pos).along(path).track(enemy).orient(missile.angle).duration(1.0f).start();
+    for (int i = 1; i <= 10; ++i) {
+        enemy = Vec2{100.0f + 6.0f * static_cast<float>(i), 4.0f * static_cast<float>(i)}; // drifts away
+        engine.update(0.1f);
+    }
+    CHECK(missile.pos.x == enemy.x && missile.pos.y == enemy.y);
+    CHECK_NEAR(missile.angle, std::atan2(approach.y, approach.x)); // still diving straight down
+}
+
+TEST(path_with_end_moves_the_last_control_point) {
+    Path<Vec2> path({0, 0});
+    path.lineTo({50, 0}).curveTo({60, -50}, {100, -50}, {100, 0});
+    const Path<Vec2> moved = path.withEnd({130, 20});
+    CHECK(moved.end().x == 130.0f && moved.end().y == 20.0f);
+    CHECK(moved.start().x == 0.0f);
+    CHECK_NEAR(moved.tangent(1.0f).x, path.tangent(1.0f).x);
+    CHECK_NEAR(moved.tangent(1.0f).y, path.tangent(1.0f).y);
+    CHECK(moved.length() > path.length());
+    CHECK(path.end().x == 100.0f); // the original is unchanged
+    const Path<Vec2> line = Path<Vec2>({1, 1}).withEnd({4, 5});
+    CHECK_NEAR(line.length(), 5.0f);
+}
+
+TEST(lost_target_flies_on_to_its_last_position) {
+    Engine engine;
+    Ship missile;
+    auto* enemy = new Ship;
+    enemy->pos = {100, 0};
+    int lost = 0, completes = 0;
+    engine.tween(missile.pos).track(enemy->pos, enemy->lifetime).duration(1.0f)
+        .onTargetLost([&] { ++lost; })
+        .onComplete([&] { ++completes; })
+        .start();
+    engine.update(0.5f);
+    enemy->pos = {80, 20};
+    engine.update(0.25f); // last reading: (80, 20)
+    delete enemy;         // ASan: the tween must not read enemy->pos from now on
+    engine.update(0.1f);
+    engine.update(0.1f);
+    CHECK(lost == 1);
+    engine.update(1.0f);
+    CHECK(completes == 1);
+    CHECK(missile.pos.x == 80.0f && missile.pos.y == 20.0f);
+}
+
+TEST(on_target_lost_can_stop_the_missile) {
+    Engine engine;
+    Vec2 missile;
+    auto* enemy = new Ship;
+    enemy->pos = {100, 0};
+    int updatesAfter = 0;
+    bool exploded = false;
+    Vec2 explodedAt{-1, -1};
+    Handle h;
+    h = engine.tween(missile).track(enemy->pos, enemy->lifetime)
+            .onTargetLost([&] { exploded = true; explodedAt = missile; h.stop(); })
+            .onUpdate([&] { updatesAfter += exploded ? 1 : 0; })
+            .start();
+    engine.update(0.5f);
+    delete enemy;
+    engine.update(0.25f);
+    CHECK(exploded);
+    CHECK(!h.isActive());
+    CHECK(updatesAfter == 0);
+    CHECK_NEAR(explodedAt.x, 75.0f); // flew on towards the last known position, then stopped
+    engine.update(0.25f);
+    CHECK(missile.x == explodedAt.x && missile.y == explodedAt.y); // and stays there
+}
+
+TEST(on_target_lost_can_destroy_the_missile_itself) {
+    Engine engine;
+    auto* missile = new Ship;
+    auto* enemy = new Ship;
+    enemy->pos = {100, 0};
+    int completes = 0;
+    engine.tween(missile->pos).track(enemy->pos, enemy->lifetime).owner(missile->lifetime)
+        .onTargetLost([&] { delete missile; missile = nullptr; })
+        .onUpdate([&] { CHECK(missile != nullptr); })
+        .onComplete([&] { ++completes; })
+        .start();
+    engine.update(0.5f);
+    delete enemy;
+    engine.update(0.25f); // ASan: nothing may touch the missile after the callback
+    engine.update(1.0f);
+    CHECK(missile == nullptr);
+    CHECK(completes == 0);
+    CHECK(engine.empty());
+}
+
+TEST(track_without_lifetime_plus_owner_stops_with_the_target) {
+    Engine engine;
+    Vec2 missile;
+    auto* enemy = new Ship;
+    engine.tween(missile).track(enemy->pos).owner(enemy->lifetime).start();
+    engine.update(0.5f);
+    delete enemy;
+    engine.update(0.5f);
+    CHECK(engine.empty());
+}
+
+TEST(each_start_tracks_independently) {
+    Engine engine;
+    Vec2 m1, m2;
+    auto* enemy = new Ship;
+    enemy->pos = {10, 0};
+    int lost = 0;
+    auto missile = engine.tween(m1).track(enemy->pos, enemy->lifetime).onTargetLost([&] { ++lost; });
+    missile.start();
+    engine.tween(m2).track(enemy->pos, enemy->lifetime).onTargetLost([&] { ++lost; }).start();
+    missile.start(); // the same builder again: its own last-known position
+    engine.update(0.5f);
+    delete enemy;
+    engine.update(1.0f);
+    CHECK(lost == 3);
+    CHECK(m1.x == 10.0f && m2.x == 10.0f);
+}
+
+TEST(track_works_for_numbers_ints_and_colours) {
+    Engine engine;
+    float x = 0, goal = 10;
+    int n = 0, goalN = 100;
+    Color c, goalC{1, 1, 1};
+    engine.tween(x).track(goal).start();
+    engine.tween(n).track(goalN).start();
+    engine.tween(c).track(goalC).start();
+    engine.update(0.5f);
+    goal = 20;
+    goalN = 50;
+    engine.update(0.25f);
+    CHECK_NEAR(x, 15.0f);
+    CHECK(n == 38);
+    CHECK_NEAR(c.r, 0.75f);
+}
+
+TEST(seek_and_finish_with_track) {
+    Engine engine;
+    Vec2 missile, enemy{10, 0};
+    auto h = engine.tween(missile).track(enemy).start();
+    h.seek(0.5f);
+    CHECK_NEAR(missile.x, 5.0f);
+    enemy = {20, 0};
+    h.finish();
+    CHECK(missile.x == 20.0f);
+}
+
+TEST(swarm_of_homing_missiles) {
+    Engine engine;
+    Ship enemy;
+    enemy.pos = {300, 0};
+    std::vector<Ship> missiles(8);
+    int hits = 0;
+    auto swarm = engine.group().stagger(0.05f).onComplete([&] { hits = -hits; });
+    for (std::size_t i = 0; i < missiles.size(); ++i) {
+        Path<Vec2> launch({0, 0});
+        const float spread = static_cast<float>(i) * 25.0f - 87.5f;
+        launch.curveTo({40, spread * 2}, {200, spread}, enemy.pos);
+        swarm.add(engine.tween(missiles[i].pos).along(launch).track(enemy.pos, enemy.lifetime)
+                      .orient(missiles[i].angle).owner(missiles[i].lifetime).ease(ease::inQuad)
+                      .onComplete([&, i] {
+                          CHECK(dist(missiles[i].pos, enemy.pos) < 1e-3f); // on the enemy when it lands
+                          ++hits;
+                      }));
+    }
+    swarm.start();
+    for (int i = 1; i <= 30; ++i) {
+        enemy.pos = Vec2{300.0f - 1.5f * static_cast<float>(i), 4.0f * static_cast<float>(i)}; // evades
+        engine.update(1.0f / 20.0f);
+    }
+    CHECK(hits == -8); // every missile hit, then the group completed
+}
+
 } // namespace
 
 int main() {

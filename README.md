@@ -18,8 +18,11 @@ engine.update(deltaSeconds);
 - **Safe by design.** The engine owns every tween. `start()` returns a `Handle` that you can keep and use safely after the tween ends, after it is stopped, and even after the engine is destroyed. Tweens can be started, stopped or cleared from inside their own callbacks.
 - **Tweens any value type** with `a + (b - a) * t`: `float`, `double`, `int` (rounded), or your own vector and colour types.
 - **31 easing functions** (Penner's equations), CSS-style `cubicBezier`, or any `float(float)` function or lambda.
-- **Built for UI:** `overwrite()` stops older tweens of the same value, so fast hover in/out never fights.
+- **Built for UI:** `overwrite()` stops older tweens of the same value, so fast hover in/out never fights. Groups run tweens in parallel, with stagger for lists.
+- **Safe with widgets that die mid-animation:** bind tweens to a `Lifetime` member and they stop when the widget is destroyed.
 - **Built for games:** time scale per engine and per tween for slow motion and pausing, plus `finish()` and `seek()` to skip or scrub.
+- **Curved motion paths:** move along bezier curves or through waypoints at an even speed, optionally turning to face the direction of travel.
+- **Homing:** `track()` makes the end of a path follow a moving target, for missiles, magnets and pickups that fly to the player.
 - **Chains, delays, repeats and yoyo**, with leftover frame time carried over, so a long frame lands exactly where it should.
 
 ## Using it
@@ -35,7 +38,7 @@ After `cmake --install`, `find_package(ptween 2 REQUIRED)` works too.
 
 ### Without CMake
 
-Add `include/` to your include path. Both headers together are about 750 lines.
+Add `include/` to your include path. The three headers together are about 1,400 lines.
 
 ## Guide
 
@@ -74,6 +77,115 @@ engine.tween(alpha).to(1.0f).duration(0.5f)
 ```
 
 Each step in a chain can have its own easing, delay, repeat and callbacks.
+
+### Curved paths
+
+`ptween::Path` builds a curve from segments, like SVG or a drawing tool. `along()` moves a tween's target along it:
+
+```cpp
+ptween::Path<Vec2> arc(coin.pos);                       // start where the coin is
+arc.curveTo({coin.pos.x, coin.pos.y - 120}, {hud.x, hud.y - 60}, hud);
+
+engine.tween(coin.pos).along(arc).duration(0.6f)
+      .ease(ptween::ease::inOutCubic)
+      .orientDegrees(coin.rotation)                     // face the direction of travel
+      .onComplete([&] { score += 10; })
+      .start();
+```
+
+Segments:
+
+```cpp
+ptween::Path<Vec2> path;
+path.moveTo(a)                  // start point
+    .lineTo(b)                  // straight line
+    .quadTo(control, c)         // quadratic bezier
+    .curveTo(c1, c2, d)         // cubic bezier
+    .close();                   // straight line back to the start
+```
+
+Or a smooth curve through waypoints, for enemy routes or camera rails:
+
+```cpp
+auto route = ptween::Path<Vec2>::through({{0, 0}, {120, 80}, {240, -40}, {400, 0}});
+engine.tween(enemy.pos).along(route).duration(4.0f).orient(enemy.angle).repeat(ptween::infinite).yoyo().start();
+```
+
+How it behaves:
+- **Even speed.** A raw bezier speeds up and slows down depending on where its control points are. pTween measures the curve, so with linear easing the target covers equal distances in equal time, and the easing you pick is the only thing that changes the speed.
+- **Overshoot keeps going.** With `outBack` or `outElastic`, the target carries on a little past the end along the curve's direction, then settles.
+- **Facing.** `orient(radians)` or `orientDegrees(degrees)` writes the direction of travel every update, measured like `std::atan2(y, x)`.
+- **Copied.** `along()` copies the path, so you can change or reuse yours straight away.
+- `path.point(t)`, `path.tangent(t)`, `path.length()` and `path.polyline(count)` sample the curve, for example to draw it or to place things along it.
+
+A `Path` works with any vector type that has `x` and `y` members (and `z`, for 3D) plus `+`, `-` and `* float`. That covers glm, raylib (with `raymath.h`) and SFML vectors. `Path<float>` gives a 1D path.
+
+### Homing missiles and moving targets
+
+`track()` makes a tween end on a value that keeps moving. With `along()`, the path's end point follows the target, and so does its last control point, so the missile keeps the approach you drew:
+
+```cpp
+ptween::Path<Vec2> launch(missile.pos);
+launch.curveTo(missile.pos + Vec2{0, -150},      // fires straight up first
+               enemy.pos + Vec2{0, -100},        // then dives onto the target
+               enemy.pos);
+
+engine.tween(missile.pos).along(launch)
+      .track(enemy.pos, enemy.lifetime)          // the end follows the enemy
+      .orient(missile.angle)
+      .owner(missile.lifetime)
+      .duration(0.8f).ease(ptween::ease::inQuad) // speeds up as it flies
+      .onTargetLost([&] { /* the enemy died mid-flight */ })
+      .onComplete([&] { explode(missile); })
+      .start();
+```
+
+The tween always lands on the target exactly when the duration ends. Without `along()`, `track(target)` flies in a straight line to wherever the target is, and that works for any tweenable type, so a HUD counter can also chase a score that keeps changing.
+
+If the target can be destroyed mid-flight, pass its `Lifetime` as the second argument. When it goes, the tween stops reading the target, carries on to its last known position and calls `onTargetLost()` once. In that callback, call the handle's `stop()` to make the missile explode in mid-air, or do nothing to let it land where the enemy was. The callback may even destroy the missile itself: with `owner(missile.lifetime)` set, nothing touches the missile afterwards.
+
+Give each missile its own launch path and start them as a group for a swarm:
+
+```cpp
+auto swarm = engine.group().stagger(0.05f);
+for (Missile& m : missiles) {
+    ptween::Path<Vec2> launch(m.pos);
+    launch.curveTo(m.pos + randomKick(), enemy.pos + Vec2{0, -80}, enemy.pos);
+    swarm.add(engine.tween(m.pos).along(launch).track(enemy.pos, enemy.lifetime)
+                    .orient(m.angle).owner(m.lifetime).ease(ptween::ease::inQuad));
+}
+swarm.start();
+```
+
+A tracked target is read when the engine updates, so move your enemies before calling `engine.update()`, as game logic usually does. Otherwise the missile aims at where the target was one frame earlier.
+
+Tweens always arrive on time. For missiles that can miss, with a turn rate and fuel, use steering physics instead.
+
+### Groups
+
+A group runs several tweens or chains at the same time, under one handle:
+
+```cpp
+ptween::Handle h = engine.group()
+    .add(engine.tween(panel.y).to(0.0f).ease(ptween::ease::outBack))
+    .add(engine.tween(panel.alpha).to(1.0f).duration(0.3f))
+    .add(engine.tween(title.scale).from(0.8f).to(1.0f).delay(0.1f))
+    .onComplete([] { /* every member has finished */ })
+    .start();
+```
+
+The handle's `pause()`, `resume()`, `stop()`, `finish()`, `seek()` and `setTimeScale()` act on every member, and `isActive()` stays true until the last one ends.
+
+`stagger()` starts each member a little after the one before, which suits menus and lists:
+
+```cpp
+auto list = engine.group().stagger(0.05f);
+for (Item& item : items)
+    list.add(engine.tween(item.x).from(-40.0f).to(0.0f).duration(0.25f));
+list.start();
+```
+
+The group's `onComplete` fires once every member has ended. Stopping, clearing or seeking past the end skips it, and so does the owner being destroyed (see below). A member taken over by `overwrite()` or stopped with `stopTweensOf()` counts as ended.
 
 ### Callbacks
 
@@ -178,9 +290,34 @@ Custom easing:
 .ease([](float t) { return t * t * (3.0f - 2.0f * t); })   // smoothstep
 ```
 
+### Widgets that are destroyed mid-animation
+
+A tween writes to the variable you gave it. If the object holding that variable is destroyed first, as happens all the time with UI widgets, the tween would write to freed memory. To prevent that, give the object a `ptween::Lifetime` and bind its tweens with `owner()`:
+
+```cpp
+struct Button {
+    float scale = 1.0f;
+    ptween::Lifetime lifetime;   // stops every tween bound to it when the Button dies
+
+    void onHover(ptween::Engine& engine, bool hovered) {
+        engine.tween(scale).to(hovered ? 1.1f : 1.0f).duration(0.15f)
+              .overwrite().owner(lifetime).start();
+    }
+};
+```
+
+Call `owner()` more than once to bind a tween to several objects; it stops when any of them is destroyed. A missile, for example, can stop with its own lifetime or its launcher's.
+
+Once the button is destroyed, its tweens stop. They never touch the button's memory again and never fire its callbacks, even when the button is destroyed from inside one of those callbacks. Groups take `owner()` too, which binds every member.
+
+Details:
+- Copying or moving an object gives the copy a fresh `Lifetime`. That is what you want: the tweens were started on the original's members, so they stop with the original. When a `std::vector<Button>` grows and moves its elements, tweens on the old elements stop instead of writing to freed memory.
+- `lifetime.reset()` stops every tween bound so far, without destroying the object.
+- Without `Lifetime`, call `engine.stopTweensOf(member)` in the destructor.
+
 ### Rules
 
-- A tweened variable must outlive its tween, or stop the tween first.
+- A tweened variable must outlive its tween: bind it with `owner()` or stop it first.
 - One engine per thread. The engine is not thread-safe.
 - Calling `engine.update()` from inside a callback is ignored.
 
@@ -207,6 +344,9 @@ Version 2 is a rewrite with a new API.
 | `pTweenStep(absoluteTime)` | `engine.update(deltaTime)` |
 | `pTween::Destroy(tween)` | `handle.stop()` |
 | `pTweenDeleteAllTweens()` | `engine.clear()` |
+| (none) | `engine.group()` for parallel tweens |
+| (none) | `.along(path)` for curved motion |
+| (none) | `.track(target)` for homing |
 | `pTweenPauseAllTweens()` / `pTweenResumeAllTweens()` | `engine.pauseAll()` / `engine.resumeAll()` |
 
 The library no longer depends on FastDelegate or Signal, so it is now MIT-licensed throughout. The easing equations are Robert Penner's, under the BSD licence included in `LICENSE`.
