@@ -1169,6 +1169,241 @@ TEST(types_without_x_and_y_still_tween) {
     CHECK_NEAR(c.g, 0.25f);
 }
 
+// --- Multiple owners ---------------------------------------------------------------
+
+struct Ship {
+    Vec2 pos;
+    float angle = 0.0f;
+    Lifetime lifetime;
+};
+
+TEST(tween_stops_when_any_owner_goes) {
+    for (int which = 0; which < 2; ++which) {
+        Engine engine;
+        auto* missile = new Ship;
+        auto* launcher = new Ship;
+        engine.tween(missile->pos).to(Vec2{10, 0}).owner(missile->lifetime).owner(launcher->lifetime).start();
+        engine.update(0.5f);
+        if (which == 0) {
+            delete missile;
+            missile = nullptr;
+        } else {
+            delete launcher;
+            launcher = nullptr;
+        }
+        engine.update(0.5f); // ASan: must not touch a freed Ship
+        CHECK(engine.empty());
+        delete missile;
+        delete launcher;
+    }
+}
+
+TEST(group_with_several_owners) {
+    Engine engine;
+    auto* a = new Ship;
+    auto* b = new Ship;
+    engine.group().add(engine.tween(a->angle).to(1.0f)).owner(a->lifetime).owner(b->lifetime).start();
+    delete b;
+    engine.update(0.5f);
+    CHECK(a->angle == 0.0f);
+    CHECK(engine.empty());
+    delete a;
+}
+
+// --- Tracking a moving target ------------------------------------------------
+
+TEST(track_hits_a_moving_target) {
+    Engine engine;
+    Vec2 missile{0, 0}, enemy{100, 0};
+    engine.tween(missile).track(enemy).duration(1.0f).start();
+    // Game logic moves the enemy before the engine updates, as in a real frame.
+    enemy = {100, 50};
+    engine.update(0.5f);
+    CHECK_NEAR(missile.x, 50.0f); // halfway to where the enemy is now
+    CHECK_NEAR(missile.y, 25.0f);
+    enemy = {100, 100};
+    engine.update(0.5f);
+    CHECK(missile.x == enemy.x && missile.y == enemy.y);
+}
+
+TEST(track_along_a_curve_keeps_the_approach_angle) {
+    Engine engine;
+    Ship missile;
+    Vec2 enemy{100, 0};
+    Path<Vec2> path({0, 0});
+    path.curveTo({0, -100}, {100, -100}, {100, 0}); // fires up, comes down onto the target
+    const Vec2 approach = path.tangent(1.0f);
+    engine.tween(missile.pos).along(path).track(enemy).orient(missile.angle).duration(1.0f).start();
+    for (int i = 1; i <= 10; ++i) {
+        enemy = Vec2{100.0f + 6.0f * static_cast<float>(i), 4.0f * static_cast<float>(i)}; // drifts away
+        engine.update(0.1f);
+    }
+    CHECK(missile.pos.x == enemy.x && missile.pos.y == enemy.y);
+    CHECK_NEAR(missile.angle, std::atan2(approach.y, approach.x)); // still diving straight down
+}
+
+TEST(path_with_end_moves_the_last_control_point) {
+    Path<Vec2> path({0, 0});
+    path.lineTo({50, 0}).curveTo({60, -50}, {100, -50}, {100, 0});
+    const Path<Vec2> moved = path.withEnd({130, 20});
+    CHECK(moved.end().x == 130.0f && moved.end().y == 20.0f);
+    CHECK(moved.start().x == 0.0f);
+    CHECK_NEAR(moved.tangent(1.0f).x, path.tangent(1.0f).x);
+    CHECK_NEAR(moved.tangent(1.0f).y, path.tangent(1.0f).y);
+    CHECK(moved.length() > path.length());
+    CHECK(path.end().x == 100.0f); // the original is unchanged
+    const Path<Vec2> line = Path<Vec2>({1, 1}).withEnd({4, 5});
+    CHECK_NEAR(line.length(), 5.0f);
+}
+
+TEST(lost_target_flies_on_to_its_last_position) {
+    Engine engine;
+    Ship missile;
+    auto* enemy = new Ship;
+    enemy->pos = {100, 0};
+    int lost = 0, completes = 0;
+    engine.tween(missile.pos).track(enemy->pos, enemy->lifetime).duration(1.0f)
+        .onTargetLost([&] { ++lost; })
+        .onComplete([&] { ++completes; })
+        .start();
+    engine.update(0.5f);
+    enemy->pos = {80, 20};
+    engine.update(0.25f); // last reading: (80, 20)
+    delete enemy;         // ASan: the tween must not read enemy->pos from now on
+    engine.update(0.1f);
+    engine.update(0.1f);
+    CHECK(lost == 1);
+    engine.update(1.0f);
+    CHECK(completes == 1);
+    CHECK(missile.pos.x == 80.0f && missile.pos.y == 20.0f);
+}
+
+TEST(on_target_lost_can_stop_the_missile) {
+    Engine engine;
+    Vec2 missile;
+    auto* enemy = new Ship;
+    enemy->pos = {100, 0};
+    int updatesAfter = 0;
+    bool exploded = false;
+    Vec2 explodedAt{-1, -1};
+    Handle h;
+    h = engine.tween(missile).track(enemy->pos, enemy->lifetime)
+            .onTargetLost([&] { exploded = true; explodedAt = missile; h.stop(); })
+            .onUpdate([&] { updatesAfter += exploded ? 1 : 0; })
+            .start();
+    engine.update(0.5f);
+    delete enemy;
+    engine.update(0.25f);
+    CHECK(exploded);
+    CHECK(!h.isActive());
+    CHECK(updatesAfter == 0);
+    CHECK_NEAR(explodedAt.x, 75.0f); // flew on towards the last known position, then stopped
+    engine.update(0.25f);
+    CHECK(missile.x == explodedAt.x && missile.y == explodedAt.y); // and stays there
+}
+
+TEST(on_target_lost_can_destroy_the_missile_itself) {
+    Engine engine;
+    auto* missile = new Ship;
+    auto* enemy = new Ship;
+    enemy->pos = {100, 0};
+    int completes = 0;
+    engine.tween(missile->pos).track(enemy->pos, enemy->lifetime).owner(missile->lifetime)
+        .onTargetLost([&] { delete missile; missile = nullptr; })
+        .onUpdate([&] { CHECK(missile != nullptr); })
+        .onComplete([&] { ++completes; })
+        .start();
+    engine.update(0.5f);
+    delete enemy;
+    engine.update(0.25f); // ASan: nothing may touch the missile after the callback
+    engine.update(1.0f);
+    CHECK(missile == nullptr);
+    CHECK(completes == 0);
+    CHECK(engine.empty());
+}
+
+TEST(track_without_lifetime_plus_owner_stops_with_the_target) {
+    Engine engine;
+    Vec2 missile;
+    auto* enemy = new Ship;
+    engine.tween(missile).track(enemy->pos).owner(enemy->lifetime).start();
+    engine.update(0.5f);
+    delete enemy;
+    engine.update(0.5f);
+    CHECK(engine.empty());
+}
+
+TEST(each_start_tracks_independently) {
+    Engine engine;
+    Vec2 m1, m2;
+    auto* enemy = new Ship;
+    enemy->pos = {10, 0};
+    int lost = 0;
+    auto missile = engine.tween(m1).track(enemy->pos, enemy->lifetime).onTargetLost([&] { ++lost; });
+    missile.start();
+    engine.tween(m2).track(enemy->pos, enemy->lifetime).onTargetLost([&] { ++lost; }).start();
+    missile.start(); // the same builder again: its own last-known position
+    engine.update(0.5f);
+    delete enemy;
+    engine.update(1.0f);
+    CHECK(lost == 3);
+    CHECK(m1.x == 10.0f && m2.x == 10.0f);
+}
+
+TEST(track_works_for_numbers_ints_and_colours) {
+    Engine engine;
+    float x = 0, goal = 10;
+    int n = 0, goalN = 100;
+    Color c, goalC{1, 1, 1};
+    engine.tween(x).track(goal).start();
+    engine.tween(n).track(goalN).start();
+    engine.tween(c).track(goalC).start();
+    engine.update(0.5f);
+    goal = 20;
+    goalN = 50;
+    engine.update(0.25f);
+    CHECK_NEAR(x, 15.0f);
+    CHECK(n == 38);
+    CHECK_NEAR(c.r, 0.75f);
+}
+
+TEST(seek_and_finish_with_track) {
+    Engine engine;
+    Vec2 missile, enemy{10, 0};
+    auto h = engine.tween(missile).track(enemy).start();
+    h.seek(0.5f);
+    CHECK_NEAR(missile.x, 5.0f);
+    enemy = {20, 0};
+    h.finish();
+    CHECK(missile.x == 20.0f);
+}
+
+TEST(swarm_of_homing_missiles) {
+    Engine engine;
+    Ship enemy;
+    enemy.pos = {300, 0};
+    std::vector<Ship> missiles(8);
+    int hits = 0;
+    auto swarm = engine.group().stagger(0.05f).onComplete([&] { hits = -hits; });
+    for (std::size_t i = 0; i < missiles.size(); ++i) {
+        Path<Vec2> launch({0, 0});
+        const float spread = static_cast<float>(i) * 25.0f - 87.5f;
+        launch.curveTo({40, spread * 2}, {200, spread}, enemy.pos);
+        swarm.add(engine.tween(missiles[i].pos).along(launch).track(enemy.pos, enemy.lifetime)
+                      .orient(missiles[i].angle).owner(missiles[i].lifetime).ease(ease::inQuad)
+                      .onComplete([&, i] {
+                          CHECK(dist(missiles[i].pos, enemy.pos) < 1e-3f); // on the enemy when it lands
+                          ++hits;
+                      }));
+    }
+    swarm.start();
+    for (int i = 1; i <= 30; ++i) {
+        enemy.pos = Vec2{300.0f - 1.5f * static_cast<float>(i), 4.0f * static_cast<float>(i)}; // evades
+        engine.update(1.0f / 20.0f);
+    }
+    CHECK(hits == -8); // every missile hit, then the group completed
+}
+
 } // namespace
 
 int main() {

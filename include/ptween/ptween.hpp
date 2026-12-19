@@ -80,6 +80,15 @@ private:
 
 namespace detail {
 
+// Lifetimes a tween is bound to. It stops when any of them is destroyed.
+using Owners = std::vector<std::weak_ptr<char>>;
+
+inline bool anyGone(const Owners& owners) {
+    for (const auto& o : owners)
+        if (o.expired()) return true;
+    return false;
+}
+
 struct Step {
     float duration = 1.0f;
     float delay = 0.0f;
@@ -88,15 +97,14 @@ struct Step {
     Ease ease = ease::linear;
     const void* target = nullptr; // tweened variable, or null for setters
     bool overwrite = false;
-    std::weak_ptr<char> owner;
-    bool owned = false;
+    Owners owners;
     std::function<void()> begin;      // captures the start value (once)
     std::function<void(float)> apply; // writes the value for an eased progress
     Callback onStart;
     Callback onUpdate;
     Callback onComplete;
 
-    bool ownerGone() const { return owned && owner.expired(); }
+    bool ownerGone() const { return anyGone(owners); }
 };
 
 struct Chain {
@@ -129,8 +137,7 @@ struct Group {
     std::vector<std::uint64_t> members;
     std::size_t left = 0;
     Callback onComplete;
-    std::weak_ptr<char> owner;
-    bool owned = false;
+    Owners owners;
     bool quiet = false; // stopped, cleared or seeked past the end: no onComplete
 };
 
@@ -165,19 +172,18 @@ public:
     }
 
     std::uint64_t addGroup(std::vector<std::vector<Step>> members, float stagger, Callback onComplete,
-                           std::weak_ptr<char> owner, bool owned) {
+                           Owners owners) {
         Guard guard(*this);
         for (const auto& m : members) overwriteTargetsOf(m);
         if (members.empty()) {
-            if (onComplete && !(owned && owner.expired())) onComplete();
+            if (onComplete && !anyGone(owners)) onComplete();
             return 0;
         }
         const std::uint64_t id = nextId_++;
         Group& group = groups_[id];
         group.left = members.size();
         group.onComplete = std::move(onComplete);
-        group.owner = std::move(owner);
-        group.owned = owned;
+        group.owners = std::move(owners);
         for (std::size_t i = 0; i < members.size(); ++i) {
             members[i].front().delay += stagger * static_cast<float>(i);
             group.members.push_back(insert(std::move(members[i]), id));
@@ -388,7 +394,7 @@ private:
         if (quiet) g.quiet = true;
         if (--g.left != 0) return;
         Callback done;
-        if (!g.quiet && !(g.owned && g.owner.expired())) done = std::move(g.onComplete);
+        if (!g.quiet && !anyGone(g.owners)) done = std::move(g.onComplete);
         groups_.erase(it);
         if (done) done();
     }
@@ -404,8 +410,10 @@ private:
         s.apply(e);
     }
 
+    // Never calls into a stopped chain, or one whose owner has gone (a value
+    // setter or onTargetLost may have destroyed it a moment ago).
     static void fire(const Chain& c, const Callback& fn) {
-        if (fn && !c.silent) fn();
+        if (fn && !c.silent && c.alive && !c.ownerGone()) fn();
     }
 
     // Checked after every callback: the chain may have been stopped, paused,
@@ -561,6 +569,12 @@ private:
 template <class T> class TweenBuilder {
 public:
     using Setter = std::function<void(const T&)>;
+    struct MotionResult {
+        T value;
+        float heading; // radians, for orient()
+        bool lostNow;  // the tracked target was found gone on this update
+    };
+    using Motion = std::function<MotionResult(const T& start, float eased)>;
 
     // Start value. Defaults to the target's value when the tween begins.
     TweenBuilder& from(const T& value) {
@@ -603,9 +617,10 @@ public:
         return *this;
     }
     // Stop this tween (and its whole chain) when `lifetime` is destroyed.
+    // Call it more than once to bind several: the tween stops when any of
+    // them goes, e.g. a missile's own lifetime and its launcher's.
     TweenBuilder& owner(const Lifetime& lifetime) {
-        step_.owner = lifetime.token_;
-        step_.owned = true;
+        step_.owners.push_back(lifetime.token_);
         return *this;
     }
     // Move along a curved path instead of from() -> to(). The path is copied,
@@ -613,17 +628,41 @@ public:
     // it controls how fast the target travels along the path.
     TweenBuilder& along(const Path<T>& path) {
         if (path.empty()) return *this;
-        auto shared = std::make_shared<const Path<T>>(path);
-        pathSample_ = [shared](float e) { return shared->sample(e); };
-        if constexpr (detail::HasXY<T>::value) {
-            pathHeading_ = [shared](float e) {
-                const T d = shared->tangent(e);
-                return std::atan2(static_cast<float>(d.y), static_cast<float>(d.x));
-            };
-        }
+        path_ = std::make_shared<const Path<T>>(path);
+        makeMotion();
         return *this;
     }
-    // With along(): write the direction of travel to `radians` every update,
+    // Home in on a value that keeps moving, such as an enemy's position. The
+    // tween still ends exactly on it, at the end of the duration.
+    //   With along(): the path's end point (and its last control point, so the
+    //   approach angle is kept) follows `target` every update.
+    //   Without: a straight line from the start value to `target`.
+    // `target` is read every update, so it must outlive the tween. Pass its
+    // Lifetime too (below) for targets that can be destroyed mid-flight.
+    TweenBuilder& track(const T& target) {
+        tracked_ = &target;
+        trackLife_.reset();
+        trackGuarded_ = false;
+        makeMotion();
+        return *this;
+    }
+    // As track(), for a target that may be destroyed first. When `lifetime`
+    // goes, the tween stops reading the target, carries on to its last known
+    // position, and calls onTargetLost() once (if set).
+    TweenBuilder& track(const T& target, const Lifetime& lifetime) {
+        tracked_ = &target;
+        trackLife_ = lifetime.token_;
+        trackGuarded_ = true;
+        makeMotion();
+        return *this;
+    }
+    // Called once when a tracked target's Lifetime is destroyed. Stop the
+    // tween here to make the missile explode, or leave it to fly on.
+    TweenBuilder& onTargetLost(Callback fn) {
+        onTargetLost_ = std::move(fn);
+        return *this;
+    }
+    // With along() or track(): write the direction of travel to `radians` every update,
     // so a sprite can face where it is going. Measured like std::atan2(y, x).
     TweenBuilder& orient(float& radians) {
         static_assert(detail::HasXY<T>::value, "orient() needs a vector type with x and y members");
@@ -684,10 +723,10 @@ private:
         std::optional<T> to;
         std::optional<T> a;
         std::optional<T> b;
-        std::function<T(float)> path;        // along(): eased progress -> point
-        std::function<float(float)> heading; // along(): eased progress -> radians
+        Motion motion; // along() / track(): (start, eased progress) -> point and heading
         float* angle;
         bool degrees;
+        Callback onTargetLost;
     };
 
     std::vector<detail::Step> withThis() const {
@@ -695,14 +734,10 @@ private:
         detail::Step s = step_;
         s.target = target_;
         auto v = std::make_shared<Values>(
-            Values{target_, setter_, from_, to_, {}, {}, pathSample_, pathHeading_, angle_, degrees_});
+            Values{target_, setter_, from_, to_, {}, {}, motionFactory_ ? motionFactory_() : Motion(),
+                   angle_, degrees_, onTargetLost_});
         s.begin = [v] {
             if (v->a) return; // already captured (seek() replays steps)
-            if (v->path) {
-                v->a = v->path(0.0f);
-                v->b = v->path(1.0f);
-                return;
-            }
             if (v->from) {
                 v->a = v->from;
             } else if (v->target) {
@@ -716,13 +751,18 @@ private:
         };
         s.apply = [v](float e) {
             if (!v->a) return;
-            const T value = v->path ? v->path(e) : detail::lerp(*v->a, *v->b, e);
+            if (v->motion) {
+                const MotionResult m = v->motion(*v->a, e);
+                if (v->target) *v->target = m.value;
+                if (v->setter) v->setter(m.value);
+                if (v->angle) *v->angle = v->degrees ? m.heading * (180.0f / ease::detail::pi) : m.heading;
+                // Last, after every write: the callback may destroy the owner.
+                if (m.lostNow && v->onTargetLost) v->onTargetLost();
+                return;
+            }
+            const T value = detail::lerp(*v->a, *v->b, e);
             if (v->target) *v->target = value;
             if (v->setter) v->setter(value);
-            if (v->angle && v->heading) {
-                const float radians = v->heading(e);
-                *v->angle = v->degrees ? radians * (180.0f / ease::detail::pi) : radians;
-            }
         };
         steps.push_back(std::move(s));
         return steps;
@@ -734,11 +774,64 @@ private:
     Setter setter_;
     std::optional<T> from_;
     std::optional<T> to_;
-    std::function<T(float)> pathSample_;
-    std::function<float(float)> pathHeading_;
     float* angle_ = nullptr;
     bool degrees_ = false;
     detail::Step step_;
+
+    // Motion along a path and/or towards a tracked target. Kept behind
+    // std::function so tweens of types that cannot form a Path (colours,
+    // say) never instantiate one. A factory, because each start() needs its
+    // own last-known-target state.
+    std::shared_ptr<const Path<T>> path_;
+    const T* tracked_ = nullptr;
+    std::weak_ptr<char> trackLife_;
+    bool trackGuarded_ = false; // track() was given the target's Lifetime
+    Callback onTargetLost_;
+    std::function<Motion()> motionFactory_;
+
+    void makeMotion() {
+        auto path = path_;
+        const T* tracked = tracked_;
+        const bool guarded = trackGuarded_;
+        auto life = trackLife_;
+        motionFactory_ = [path, tracked, guarded, life]() -> Motion {
+            struct Live {
+                std::optional<T> last;
+                bool lostFired = false;
+            };
+            auto live = std::make_shared<Live>();
+            return [path, tracked, guarded, life, live](const T& start, float e) {
+                bool lostNow = false;
+                if (tracked) {
+                    if (!guarded || !life.expired()) {
+                        live->last = *tracked;
+                    } else if (!live->lostFired) {
+                        live->lostFired = true; // target gone: fly on to where it was
+                        lostNow = true;
+                    }
+                }
+                float heading = 0.0f;
+                if constexpr (detail::canPath<T>) {
+                    if (path) {
+                        const Path<T> current = live->last ? path->withEnd(*live->last) : *path;
+                        if constexpr (detail::HasXY<T>::value) {
+                            const T d = current.tangent(e < 0.0f ? 0.0f : (e > 1.0f ? 1.0f : e));
+                            heading = std::atan2(static_cast<float>(d.y), static_cast<float>(d.x));
+                        }
+                        return MotionResult{current.sample(e), heading, lostNow};
+                    }
+                }
+                // track() alone: a straight line to wherever the target is now.
+                // Works for any tweenable type, colours and ints included.
+                const T end = live->last ? *live->last : start;
+                if constexpr (detail::HasXY<T>::value) {
+                    const T d = end - start;
+                    heading = std::atan2(static_cast<float>(d.y), static_cast<float>(d.x));
+                }
+                return MotionResult{detail::lerp(start, end, e), heading, lostNow};
+            };
+        };
+    }
 };
 
 // Runs several tweens (or chains) at the same time, controlled by one Handle.
@@ -762,8 +855,7 @@ public:
     }
     // Stops every member when `lifetime` is destroyed (onComplete won't fire).
     GroupBuilder& owner(const Lifetime& lifetime) {
-        owner_ = lifetime.token_;
-        owned_ = true;
+        owners_.push_back(lifetime.token_);
         return *this;
     }
     // Fires once every member has ended. Not if the group is stopped,
@@ -779,14 +871,9 @@ public:
         auto registry = registry_.lock();
         if (!registry) return Handle();
         std::vector<std::vector<detail::Step>> members = members_;
-        if (owned_)
-            for (auto& chain : members)
-                for (auto& step : chain)
-                    if (!step.owned) {
-                        step.owner = owner_;
-                        step.owned = true;
-                    }
-        return Handle(registry_, registry->addGroup(std::move(members), stagger_, onComplete_, owner_, owned_));
+        for (auto& chain : members)
+            for (auto& step : chain) step.owners.insert(step.owners.end(), owners_.begin(), owners_.end());
+        return Handle(registry_, registry->addGroup(std::move(members), stagger_, onComplete_, owners_));
     }
 
 private:
@@ -798,8 +885,7 @@ private:
     std::vector<std::vector<detail::Step>> members_;
     float stagger_ = 0.0f;
     Callback onComplete_;
-    std::weak_ptr<char> owner_;
-    bool owned_ = false;
+    detail::Owners owners_;
 };
 
 // Owns and drives tweens. Call update() once per frame.

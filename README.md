@@ -22,6 +22,7 @@ engine.update(deltaSeconds);
 - **Safe with widgets that die mid-animation:** bind tweens to a `Lifetime` member and they stop when the widget is destroyed.
 - **Built for games:** time scale per engine and per tween for slow motion and pausing, plus `finish()` and `seek()` to skip or scrub.
 - **Curved motion paths:** move along bezier curves or through waypoints at an even speed, optionally turning to face the direction of travel.
+- **Homing:** `track()` makes the end of a path follow a moving target, for missiles, magnets and pickups that fly to the player.
 - **Chains, delays, repeats and yoyo**, with leftover frame time carried over, so a long frame lands exactly where it should.
 
 ## Using it
@@ -37,7 +38,7 @@ After `cmake --install`, `find_package(ptween 2 REQUIRED)` works too.
 
 ### Without CMake
 
-Add `include/` to your include path. The three headers together are about 1,300 lines.
+Add `include/` to your include path. The three headers together are about 1,400 lines.
 
 ## Guide
 
@@ -118,6 +119,47 @@ How it behaves:
 - `path.point(t)`, `path.tangent(t)`, `path.length()` and `path.polyline(count)` sample the curve, for example to draw it or to place things along it.
 
 A `Path` works with any vector type that has `x` and `y` members (and `z`, for 3D) plus `+`, `-` and `* float`. That covers glm, raylib (with `raymath.h`) and SFML vectors. `Path<float>` gives a 1D path.
+
+### Homing missiles and moving targets
+
+`track()` makes a tween end on a value that keeps moving. With `along()`, the path's end point follows the target, and so does its last control point, so the missile keeps the approach you drew:
+
+```cpp
+ptween::Path<Vec2> launch(missile.pos);
+launch.curveTo(missile.pos + Vec2{0, -150},      // fires straight up first
+               enemy.pos + Vec2{0, -100},        // then dives onto the target
+               enemy.pos);
+
+engine.tween(missile.pos).along(launch)
+      .track(enemy.pos, enemy.lifetime)          // the end follows the enemy
+      .orient(missile.angle)
+      .owner(missile.lifetime)
+      .duration(0.8f).ease(ptween::ease::inQuad) // speeds up as it flies
+      .onTargetLost([&] { /* the enemy died mid-flight */ })
+      .onComplete([&] { explode(missile); })
+      .start();
+```
+
+The tween always lands on the target exactly when the duration ends. Without `along()`, `track(target)` flies in a straight line to wherever the target is, and that works for any tweenable type, so a HUD counter can also chase a score that keeps changing.
+
+If the target can be destroyed mid-flight, pass its `Lifetime` as the second argument. When it goes, the tween stops reading the target, carries on to its last known position and calls `onTargetLost()` once. In that callback, call the handle's `stop()` to make the missile explode in mid-air, or do nothing to let it land where the enemy was. The callback may even destroy the missile itself: with `owner(missile.lifetime)` set, nothing touches the missile afterwards.
+
+Give each missile its own launch path and start them as a group for a swarm:
+
+```cpp
+auto swarm = engine.group().stagger(0.05f);
+for (Missile& m : missiles) {
+    ptween::Path<Vec2> launch(m.pos);
+    launch.curveTo(m.pos + randomKick(), enemy.pos + Vec2{0, -80}, enemy.pos);
+    swarm.add(engine.tween(m.pos).along(launch).track(enemy.pos, enemy.lifetime)
+                    .orient(m.angle).owner(m.lifetime).ease(ptween::ease::inQuad));
+}
+swarm.start();
+```
+
+A tracked target is read when the engine updates, so move your enemies before calling `engine.update()`, as game logic usually does. Otherwise the missile aims at where the target was one frame earlier.
+
+Tweens always arrive on time. For missiles that can miss, with a turn rate and fuel, use steering physics instead.
 
 ### Groups
 
@@ -264,6 +306,8 @@ struct Button {
 };
 ```
 
+Call `owner()` more than once to bind a tween to several objects; it stops when any of them is destroyed. A missile, for example, can stop with its own lifetime or its launcher's.
+
 Once the button is destroyed, its tweens stop. They never touch the button's memory again and never fire its callbacks, even when the button is destroyed from inside one of those callbacks. Groups take `owner()` too, which binds every member.
 
 Details:
@@ -302,6 +346,7 @@ Version 2 is a rewrite with a new API.
 | `pTweenDeleteAllTweens()` | `engine.clear()` |
 | (none) | `engine.group()` for parallel tweens |
 | (none) | `.along(path)` for curved motion |
+| (none) | `.track(target)` for homing |
 | `pTweenPauseAllTweens()` / `pTweenResumeAllTweens()` | `engine.pauseAll()` / `engine.resumeAll()` |
 
 The library no longer depends on FastDelegate or Signal, so it is now MIT-licensed throughout. The easing equations are Robert Penner's, under the BSD licence included in `LICENSE`.

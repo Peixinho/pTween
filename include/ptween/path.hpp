@@ -39,6 +39,10 @@ struct HasZ<V, std::void_t<decltype(std::declval<const V&>().z)>> : std::true_ty
 
 template <class V> inline constexpr bool alwaysFalse = false;
 
+// Whether Path<V> can be built: a floating-point number, or a vector type.
+template <class V>
+inline constexpr bool canPath = std::is_floating_point_v<V> || HasXY<V>::value;
+
 // Euclidean length of a vector (or absolute value of a number).
 template <class V> float norm(const V& v) {
     if constexpr (std::is_arithmetic_v<V>) {
@@ -163,6 +167,28 @@ public:
         return out;
     }
 
+    // A copy whose end point is moved to `end`. The last control point moves
+    // with it, so the curve keeps its approach direction: this is how a
+    // tween's track() follows a moving target. A path of one point becomes a
+    // straight line to `end`.
+    Path withEnd(const V& end) const {
+        if (empty()) return Path(end);
+        if (segments() == 0) {
+            Path line(points_.front());
+            line.lineTo(end);
+            return line;
+        }
+        Path moved = *this;
+        const std::size_t n = moved.points_.size();
+        moved.points_[n - 2] = moved.points_[n - 2] + (end - moved.points_[n - 1]);
+        moved.points_[n - 1] = end;
+        moved.total_ -= moved.tables_.back()[kSamples];
+        moved.tables_.pop_back();
+        moved.ends_.pop_back();
+        moved.measure(moved.segments() - 1);
+        return moved;
+    }
+
     // Like point(), but carries on in a straight line past either end, so
     // overshooting easings (back, elastic) keep moving instead of sticking.
     V sample(float t) const {
@@ -180,7 +206,12 @@ private:
         points_.push_back(c1);
         points_.push_back(c2);
         points_.push_back(p);
-        const std::size_t seg = segments() - 1;
+        measure(segments() - 1);
+        return *this;
+    }
+
+    // Measures the arc length of segment `seg`, which must be the last one.
+    void measure(std::size_t seg) {
         std::array<float, kSamples + 1> table{};
         V previous = points_[seg * 3];
         float length = 0.0f;
@@ -193,7 +224,6 @@ private:
         tables_.push_back(table);
         total_ += length;
         ends_.push_back(total_);
-        return *this;
     }
 
     V bezier(std::size_t seg, float u) const {
